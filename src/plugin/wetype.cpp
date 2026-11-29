@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <cwchar>
 #include <fcitx-utils/capabilityflags.h>
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/key.h>
@@ -329,6 +330,56 @@ static void clearDisplayState(State *state) {
   state->editableBegin = 0;
   state->cursorStops.clear();
 }
+
+static std::string candidatePreview(std::string_view text, int maxColumns) {
+  // Bound display work even when the phrase contains many zero-width marks.
+  constexpr size_t maxBytes = 256;
+  std::string preview;
+  preview.reserve(std::min(text.size(), maxBytes));
+  int columns = 0;
+  size_t cluster = 0;
+  bool afterJoiner = false, firstRegionalIndicator = false;
+  for (auto at = text.begin(); at != text.end();) {
+    uint32_t scalar;
+    const auto next = utf8::getNextChar(at, text.end(), &scalar);
+    if (!utf8::isValidChar(scalar))
+      break;
+    const bool space = scalar < 0x20 || (scalar >= 0x7f && scalar < 0xa0) ||
+                       scalar == 0x2028 || scalar == 0x2029;
+    const bool joiner = scalar == 0x200d;
+    const bool variation = (scalar >= 0xfe00 && scalar <= 0xfe0f) ||
+                           (scalar >= 0xe0100 && scalar <= 0xe01ef);
+    const int measured = joiner || variation
+                             ? 0
+                             : (scalar < 0x7f || space ? 1 : wcwidth(wchar_t(scalar)));
+    const int width = measured < 0 ? 2 : measured;
+    const bool regionalIndicator = scalar >= 0x1f1e6 && scalar <= 0x1f1ff;
+    const bool continuation = width == 0 || afterJoiner ||
+        (scalar >= 0x1f3fb && scalar <= 0x1f3ff) ||
+        (regionalIndicator && firstRegionalIndicator);
+    if (!continuation)
+      cluster = preview.size();
+    if (columns + width > maxColumns ||
+        preview.size() + size_t(next - at) > maxBytes) {
+      preview.resize(cluster);
+      break;
+    }
+    if (space)
+      preview += ' ';
+    else
+      preview.append(at, next);
+    columns += width;
+    if (next == text.end())
+      return preview;
+    afterJoiner = joiner;
+    firstRegionalIndicator = regionalIndicator && !firstRegionalIndicator;
+    at = next;
+  }
+  if (!text.empty())
+    preview += "…";
+  return preview;
+}
+
 class Word : public CandidateWord {
   WeType *engine_;
   unsigned index_;
@@ -2317,6 +2368,10 @@ class WeType : public InputMethodEngineV2 {
     updateVMenu(ic, s);
     panel(ic, s);
   }
+  int candidatePreviewColumns() const {
+    // In a horizontal list several previews share the width of one row.
+    return vertical_ ? 64 : std::clamp(160 / pageSize_, 18, 40);
+  }
   void updateVMenu(InputContext *ic, State *s) {
     auto list = std::make_unique<CommonCandidateList>();
     list->setPageSize(pageSize_);
@@ -2328,18 +2383,10 @@ class WeType : public InputMethodEngineV2 {
                               : KeyList{});
     list->setLayoutHint(vertical_ ? CandidateLayoutHint::Vertical
                                   : CandidateLayoutHint::Horizontal);
+    const int previewColumns = candidatePreviewColumns();
     for (size_t i = 0; i < std::min<size_t>(s->vMenuEntries.size(), 5000);
          ++i) {
-      const auto &text = s->vMenuEntries[i].first;
-      size_t end = std::min<size_t>(text.size(), 120);
-      while (end < text.size() && end &&
-             (static_cast<unsigned char>(text[end]) & 0xc0) == 0x80)
-        --end;
-      auto display = text.substr(0, end);
-      std::replace(display.begin(), display.end(), '\n', ' ');
-      std::replace(display.begin(), display.end(), '\r', ' ');
-      if (end < text.size())
-        display += "…";
+      auto display = candidatePreview(s->vMenuEntries[i].first, previewColumns);
       if (!nativeLabels && s->vMenu != VMenu::Main)
         display = std::to_string(i % pageSize_ + 1) + display;
       list->append<VMenuWord>(this, std::move(display), i, s->vMenuGeneration,
@@ -3612,6 +3659,7 @@ class WeType : public InputMethodEngineV2 {
     auto *candidates = s->candidates.get();
     auto *cloudFlags = s->cloudFlags.get();
     const bool wechat = wetype::WeChatEmoticons::isWeChat(ic->program());
+    const int previewColumns = candidatePreviewColumns();
     if ((!s->preedit.empty() || s->vMode) && candidates &&
         json_object_is_type(candidates, json_type_array))
       for (size_t i = 0;
@@ -3637,7 +3685,7 @@ class WeType : public InputMethodEngineV2 {
           const auto *emoticon = wechat ? wechatEmoticons_.find(text) : nullptr;
           if (emoticon && wechatFont_)
             display += utf8::UCS4ToUTF8(emoticon->codepoint) + " ";
-          display += text;
+          display += candidatePreview(text, previewColumns);
           list->append<Word>(this, std::move(display), i, s->revision);
         }
       }
