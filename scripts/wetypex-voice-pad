@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Opt-in desktop shortcut for recording and inserting a final WeTypeX result."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, '@CMAKE_INSTALL_FULL_DATADIR@/fcitx5-wetypex')
+from voice_stream import copy_to_clipboard
+
+DATA = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share'))
+STATE = Path(os.environ.get('WETYPE_STATE_DIR', DATA / 'fcitx5-wetypex/state'))
+VOICE = '@CMAKE_INSTALL_FULL_BINDIR@/fcitx5-wetypex-voice'
+OVERLAY = '@CMAKE_INSTALL_FULL_DATADIR@/fcitx5-wetypex/wetypex-voice-overlay'
+KEYBOARD = '@CMAKE_INSTALL_FULL_DATADIR@/fcitx5-wetypex/wetypex-voice-keyboard'
+
+MOONLIGHT = re.compile(r'(^|[.\s])moonlight(?:-qt)?($|\s)', re.I)
+TERMINALS = re.compile(r'(^|[.\s])(konsole|terminal|gnome-terminal|'
+                       r'xfce4-terminal|kitty|alacritty|foot|wezterm)($|\s)', re.I)
+
+
+def query(*command):
+    return subprocess.check_output(command, encoding='utf-8', timeout=2).strip()
+
+
+def sway_focus(node):
+    if node.get('focused') and node.get('type') in ('con', 'floating_con'):
+        return node
+    for child in node.get('nodes', []) + node.get('floating_nodes', []):
+        focused = sway_focus(child)
+        if focused:
+            return focused
+    return None
+
+
+def target():
+    if not os.environ.get('WAYLAND_DISPLAY'):
+        window = query('xdotool', 'getwindowfocus')
+        focus = query('xdotool', 'getwindowfocus', '-f')
+        classes = re.findall(r'"([^"]+)"', query('xprop', '-id', window, 'WM_CLASS'))
+        if classes:
+            return ('x11', window, focus, ' '.join(classes))
+    elif os.environ.get('SWAYSOCK'):
+        node = sway_focus(json.loads(query('swaymsg', '-rt', 'get_tree')))
+        if node:
+            app = node.get('app_id') or (node.get('window_properties') or {}).get('class')
+            if app:
+                return ('sway', node['id'], None, app)
+    else:
+        window = query('kdotool', 'getactivewindow')
+        if window:
+            app = query('kdotool', 'getwindowclassname', window)
+            if app:
+                return ('kde', window, None, app)
+    raise RuntimeError('当前没有可安全确定的上屏窗口')
+
+
+def paste(window):
+    backend, _, _, application = window
+    mods = ['ctrl']
+    mode = 'desktop'
+    if MOONLIGHT.search(application):
+        mods += ['alt', 'shift']
+        mode = 'moonlight'
+    elif TERMINALS.search(application):
+        mods.append('shift')
+        mode = 'terminal'
+    if backend == 'x11':
+        command = ['xdotool', 'key', '+'.join([*mods, 'v'])]
+    elif backend == 'sway':
+        command = [KEYBOARD, mode]
+    else:
+        names = {'ctrl': 'Control', 'alt': 'Alt', 'shift': 'Shift'}
+        sequence = ''.join(names[modifier] + '{' for modifier in mods)
+        command = ['keymapperctl', '--output', sequence + 'V' + '}' * len(mods)]
+    subprocess.run(command, check=True, timeout=3)
+
+
+def voice(command, token):
+    args = ['1', '1', token] if command == 'start' else [token]
+    result = subprocess.run([VOICE, command, *args], capture_output=True,
+                            encoding='utf-8', timeout=10,
+                            env=dict(os.environ, WETYPE_VOICE_SOURCE='pad'))
+    reply = json.loads(result.stdout) if result.stdout else {}
+    if result.returncode or not reply.get('ok') or reply.get('stale'):
+        raise RuntimeError(reply.get('error') or result.stderr.strip() or '语音操作未完成')
+    return reply
+
+
+class Session:
+    def __init__(self):
+        self.overlay = None
+        self.shown = None
+        self.token = None
+        self.last_trigger = 0
+        self.version = 0
+        self.stop_deadline = 0
+        self.window = None
+        self.clipboard_owner = None
+
+    def show(self, state, text=''):
+        preview = ' '.join(text[-1000:].split())
+        if self.overlay is None or self.overlay.poll() is not None:
+            wayland = bool(os.environ.get('WAYLAND_DISPLAY'))
+            executable = OVERLAY + '-wayland' if wayland else OVERLAY
+            env = dict(os.environ, QT_QPA_PLATFORM='wayland' if wayland else 'xcb')
+            self.overlay = subprocess.Popen([executable], stdin=subprocess.PIPE, env=env)
+        elif (state, preview) == self.shown:
+            return
+        self.overlay.stdin.write(f'show\t{state}\t{preview}\n'.encode())
+        self.overlay.stdin.flush()
+        self.shown = state, preview
+
+    def clear(self):
+        self.token = None
+        self.version = 0
+        self.stop_deadline = 0
+        self.shown = None
+        self.window = None
+        if self.overlay and self.overlay.poll() is None:
+            try:
+                self.overlay.stdin.write(b'hide\n')
+                self.overlay.stdin.flush()
+            except BrokenPipeError:
+                pass
+
+    def toggle(self):
+        now = time.monotonic()
+        if now - self.last_trigger < .35:
+            return
+        self.last_trigger = now
+        if self.token:
+            if not self.stop_deadline:
+                voice('stop', self.token)
+                self.stop_deadline = time.monotonic() + 55
+            return
+        token = f'{os.getpid()}-{time.monotonic_ns() // 1000}'
+        self.window = target()
+        self.show('recording')
+        try:
+            self.version = voice('start', token)['version']
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            self.clear()
+            raise
+        self.token = token
+
+    def deliver(self, window, text):
+        def still_focused():
+            try:
+                return target() == window
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                return False
+
+        if not still_focused():
+            return
+        copied, owner = copy_to_clipboard(text, still_focused)
+        if not copied:
+            raise RuntimeError('无法准备上屏所需的剪贴板')
+        previous, self.clipboard_owner = self.clipboard_owner, owner
+        try:
+            if still_focused():
+                paste(window)
+        finally:
+            if previous:
+                if previous.poll() is None:
+                    previous.terminate()
+                try:
+                    previous.wait(timeout=.5)
+                except subprocess.TimeoutExpired:
+                    previous.kill()
+                    previous.wait()
+
+    def tick(self):
+        if not self.token:
+            return
+        if self.stop_deadline and time.monotonic() >= self.stop_deadline:
+            token = self.token
+            self.clear()
+            voice('cancel', token)
+            return
+        try:
+            result = json.loads((STATE / 'voice-inbox.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return
+        if result.get('source') != 'pad' or result.get('token') != self.token:
+            if result.get('version', 0) > self.version:
+                self.clear()
+            return
+        state = result.get('state')
+        if state in ('recording', 'recognizing', 'polishing'):
+            self.show(state, result.get('text', ''))
+        elif state in ('final', 'cancelled', 'error'):
+            if state == 'final' and time.monotonic() - self.last_trigger < .35:
+                return
+            window = self.window
+            self.clear()
+            if state == 'final' and result.get('text', '').strip():
+                self.deliver(window, result['text'])
+
+
+def serve(path):
+    with path.with_suffix('.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        path.unlink(missing_ok=True)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(path))
+            server.listen(4)
+            server.settimeout(.05)
+            session = Session()
+            try:
+                while True:
+                    try:
+                        connection, _ = server.accept()
+                    except socket.timeout:
+                        connection = None
+                    if connection is not None:
+                        with connection:
+                            connection.settimeout(.3)
+                            try:
+                                if connection.recv(16) == b'trigger\n':
+                                    session.toggle()
+                                    connection.sendall(b'ok\n')
+                            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                                print(error, file=sys.stderr)
+                    try:
+                        session.tick()
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                        print(error, file=sys.stderr)
+                        if session.token:
+                            try:
+                                voice('cancel', session.token)
+                            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                                pass
+                            session.clear()
+            finally:
+                path.unlink(missing_ok=True)
+
+
+def trigger(path):
+    launched = False
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(12)
+            try:
+                client.connect(str(path))
+            except (FileNotFoundError, ConnectionRefusedError):
+                if not launched:
+                    subprocess.Popen([sys.executable, __file__, 'serve'],
+                                     start_new_session=True)
+                    launched = True
+                time.sleep(.05)
+                continue
+            client.sendall(b'trigger\n')
+            return 0 if client.recv(16) == b'ok\n' else 1
+    raise RuntimeError('无法连接快捷键语音服务')
+
+
+def main():
+    command = sys.argv[1:] or ['trigger']
+    if command not in (['trigger'], ['serve']):
+        raise RuntimeError('用法: wetypex-voice-pad trigger | serve')
+    if os.environ.get('WAYLAND_DISPLAY'):
+        if not os.access(OVERLAY + '-wayland', os.X_OK):
+            raise RuntimeError('当前构建缺少 Wayland layer-shell 语音悬浮条')
+        if os.environ.get('SWAYSOCK'):
+            if not os.access(KEYBOARD, os.X_OK):
+                raise RuntimeError('当前构建缺少 Wayland 虚拟键盘')
+            commands = ('swaymsg',)
+        else:
+            commands = ('kdotool', 'keymapperctl')
+    elif os.environ.get('DISPLAY'):
+        commands = ('xdotool', 'xprop')
+    else:
+        raise RuntimeError('快捷键语音需要图形会话')
+    missing = [name for name in commands if not shutil.which(name)]
+    if missing:
+        raise RuntimeError('快捷键语音缺少 ' + '、'.join(missing))
+    runtime = os.environ.get('XDG_RUNTIME_DIR')
+    if not runtime:
+        raise RuntimeError('找不到桌面会话运行目录 XDG_RUNTIME_DIR')
+    os.umask(0o077)
+    path = Path(runtime) / 'wetypex-voice-pad.sock'
+    return trigger(path) if command == ['trigger'] else serve(path)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError) as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)

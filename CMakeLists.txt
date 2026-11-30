@@ -272,3 +272,45 @@ set(CPACK_GENERATOR TXZ)
 include(CPack)
 
 include(cmake/LocalVoice.cmake)
+
+option(WETYPE_VOICE_PAD "Build the optional desktop voice shortcut" OFF)
+if(WETYPE_VOICE_PAD)
+  if(WETYPE_FLATPAK)
+    message(FATAL_ERROR "The desktop voice shortcut requires a native installation.")
+  endif()
+  if(DEFINED WETYPE_ENABLE_VOICE AND NOT WETYPE_ENABLE_VOICE)
+    message(FATAL_ERROR "The desktop voice shortcut requires voice input support.")
+  endif()
+  pkg_check_modules(VOICE_OVERLAY REQUIRED IMPORTED_TARGET cairo fontconfig x11 xrender xext xinerama)
+  add_executable(wetypex-voice-overlay scripts/wetypex-voice-overlay.c)
+  target_link_libraries(wetypex-voice-overlay PRIVATE PkgConfig::VOICE_OVERLAY m)
+  configure_file(scripts/wetypex-voice-pad wetypex-voice-pad @ONLY)
+  configure_file(data/wetypex-voice-pad.service.in wetypex-voice-pad.service @ONLY)
+  install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/wetypex-voice-pad DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/wetypex-voice-pad.service DESTINATION lib/systemd/user)
+  install(TARGETS wetypex-voice-overlay RUNTIME DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5-wetypex)
+  if(TARGET LayerShellQt::Interface)
+    add_executable(wetypex-voice-overlay-wayland src/voice_pad_overlay.cpp)
+    target_link_libraries(wetypex-voice-overlay-wayland PRIVATE
+      ${WETYPE_QT_PACKAGE}::Widgets LayerShellQt::Interface)
+    install(TARGETS wetypex-voice-overlay-wayland
+      RUNTIME DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5-wetypex)
+  endif()
+  find_program(WETYPE_WAYLAND_SCANNER wayland-scanner)
+  pkg_check_modules(VOICE_XKBCOMMON QUIET IMPORTED_TARGET xkbcommon)
+  if(WETYPE_WAYLAND_SCANNER AND TARGET PkgConfig::VOICE_XKBCOMMON)
+    set(protocol "${CMAKE_CURRENT_SOURCE_DIR}/data/wayland/virtual-keyboard-unstable-v1.xml")
+    add_custom_command(OUTPUT virtual-keyboard.h virtual-keyboard.c
+      COMMAND "${WETYPE_WAYLAND_SCANNER}" client-header "${protocol}" virtual-keyboard.h
+      COMMAND "${WETYPE_WAYLAND_SCANNER}" private-code "${protocol}" virtual-keyboard.c
+      DEPENDS "${protocol}" VERBATIM)
+    add_executable(wetypex-voice-keyboard src/voice_pad_wayland.c
+      ${CMAKE_CURRENT_BINARY_DIR}/virtual-keyboard.c
+      ${CMAKE_CURRENT_BINARY_DIR}/virtual-keyboard.h)
+    target_include_directories(wetypex-voice-keyboard PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+    target_link_libraries(wetypex-voice-keyboard PRIVATE
+      PkgConfig::WETYPE_WAYLAND PkgConfig::VOICE_XKBCOMMON)
+    install(TARGETS wetypex-voice-keyboard
+      RUNTIME DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5-wetypex)
+  endif()
+endif()
