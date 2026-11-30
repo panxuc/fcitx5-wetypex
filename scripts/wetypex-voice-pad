@@ -77,9 +77,14 @@ def paste(window):
     elif backend == 'sway':
         command = [KEYBOARD, mode]
     else:
-        names = {'ctrl': 'Control', 'alt': 'Alt', 'shift': 'Shift'}
+        names = {'ctrl': 'ControlLeft', 'alt': 'AltLeft', 'shift': 'ShiftLeft'}
         sequence = ''.join(names[modifier] + '{' for modifier in mods)
         command = ['keymapperctl', '--output', sequence + 'V' + '}' * len(mods)]
+        result = subprocess.run(command, timeout=3)
+        # keymapperctl 5.8 reports a successful key-up acknowledgement as 1.
+        if result.returncode not in (0, 1):
+            result.check_returncode()
+        return
     subprocess.run(command, check=True, timeout=3)
 
 
