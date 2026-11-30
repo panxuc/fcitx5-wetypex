@@ -15,12 +15,10 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.parse
-import urllib.request
 import uuid
 import zipfile
 
-from runtime_catalog import DOWNLOAD_HOSTS, validate_url, download_archive
+from runtime_catalog import download_runtime_archive
 
 FONT_ASSET = 'fonts/fcitx5-wetypex-wechat.ttf'
 ASSETS = ('fcitx5-wetypex/ui', 'fcitx5-wetypex/voice/vad',
@@ -609,16 +607,10 @@ class RuntimeManager:
             return path
         if not download:
             raise ValueError('a required original archive is not cached: ' + package['version'])
-        validate_url(package['url'], DOWNLOAD_HOSTS)
-        class Redirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, request, fp, code, message, headers, newurl):
-                validate_url(newurl, DOWNLOAD_HOSTS, allow_cdn=True)
-                self.parent.archive_last_host = urllib.parse.urlsplit(newurl).hostname
-                return super().redirect_request(request, fp, code, message, headers, newurl)
         fd, temporary = tempfile.mkstemp(prefix='.download-', dir=self.cache)
         try:
             with os.fdopen(fd, 'wb') as output:
-                download_archive(urllib.request.build_opener(Redirect()), package['url'], output)
+                download_runtime_archive(package['url'], output)
                 output.flush()
                 os.fsync(output.fileno())
             if digest(temporary) != package['sha256']:

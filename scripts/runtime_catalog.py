@@ -1,11 +1,14 @@
 """Discover official Mac runtime channels without executing website JavaScript."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import http.client
 import functools
 import json
+import os
 import re
 import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -14,6 +17,8 @@ import urllib.request
 OFFICIAL_SITE = 'https://z.weixin.qq.com/'
 DOWNLOAD_HOSTS = frozenset(('download.weread.qq.com', 'download.z.weixin.qq.com'))
 CHANNEL_KEYS = {'stable': 'InstallInfo', 'beta': 'InstallInfoTest'}
+ARCHIVE_LIMIT = 768 * 1024 * 1024
+ARCHIVE_DEADLINE = 45 * 60
 
 
 def validate_url(url, hosts, allow_cdn=False):
@@ -133,32 +138,133 @@ class _ArchiveHTTPSHandler(urllib.request.HTTPSHandler):
         return super().do_open(http_class, request, **kwargs)
 
 
-def download_archive(opener, url, output):
+class _ArchiveDownloadError(OSError):
+    pass
+
+
+def _archive_request(url, offset, end, validator=None):
+    request = urllib.request.Request(url, headers={
+        'User-Agent': 'WeTypeX runtime download', 'Accept-Encoding': 'identity',
+        'Range': 'bytes=%d-%d' % (offset, end),
+    })
+    if validator:
+        request.add_header('If-Range', validator)
+    return request
+
+
+def _archive_etag(response):
+    tag = response.headers.get('ETag', '')
+    return tag if re.fullmatch(r'"[\x21\x23-\x7e]*"', tag) else None
+
+
+def _runtime_archive_opener():
+    class Redirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, request, fp, code, message, headers, url):
+            validate_url(url, DOWNLOAD_HOSTS, allow_cdn=True)
+            self.parent.archive_last_host = urllib.parse.urlsplit(url).hostname
+            return super().redirect_request(request, fp, code, message, headers, url)
+    return urllib.request.build_opener(Redirect())
+
+
+class _RangeOutput:
+    def __init__(self, fd, offset, progress):
+        self.fd, self.offset, self.progress = fd, offset, progress
+
+    def tell(self):
+        return self.offset
+
+    def write(self, data):
+        remaining = memoryview(data)
+        while remaining:
+            size = os.pwrite(self.fd, remaining, self.offset)
+            if not size:
+                raise OSError('could not write the original archive range')
+            self.offset += size
+            remaining = remaining[size:]
+        self.progress(len(data))
+
+
+def download_runtime_archive(url, output):
+    """Parallelize validated runtime ZIP ranges when the CDN supports it."""
+    validate_url(url, DOWNLOAD_HOSTS)
+    deadline = time.monotonic() + ARCHIVE_DEADLINE
+    opener = _runtime_archive_opener()
+    size, validator = None, None
+    try:
+        with opener.open(_archive_request(url, 0, 0), timeout=15) as response:
+            validate_url(response.geturl(), DOWNLOAD_HOSTS, allow_cdn=True)
+            interval = re.fullmatch(r'bytes 0-0/(\d+)', response.headers.get('Content-Range', ''))
+            if response.status == 206 and interval:
+                size, validator = int(interval[1]), _archive_etag(response)
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, socket.timeout):
+        pass
+    if size is not None and not 0 < size <= ARCHIVE_LIMIT:
+        raise ValueError('original archive exceeds its size limit')
+    if output.tell() or not validator or not size or size < 16 * 1024 * 1024:
+        return download_archive(opener, url, output, deadline=deadline)
+
+    written, reported = 0, 0
+    lock, cancel = threading.Lock(), threading.Event()
+    fd = output.fileno()
+
+    def progress(count):
+        nonlocal written, reported
+        with lock:
+            written += count
+            if written - reported >= 32 * 1024 * 1024:
+                print('Original archive downloaded: %d MiB' % (written // (1024 * 1024)),
+                      file=sys.stderr)
+                reported = written
+
+    def transfer(index):
+        start, end = size * index // 4, size * (index + 1) // 4
+        download_archive(_runtime_archive_opener(), url, _RangeOutput(fd, start, progress),
+                         deadline=deadline, range_end=end, full_size=size,
+                         validator=validator, cancel=cancel, address_offset=index)
+
+    print('Downloading original archive over four connections', file=sys.stderr)
+    try:
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(transfer, index) for index in range(4)]
+            try:
+                for future in as_completed(futures):
+                    future.result()
+            except BaseException:
+                cancel.set()
+                raise
+    except _ArchiveDownloadError:
+        if time.monotonic() >= deadline:
+            raise
+        print('Parallel download unavailable; retrying the original archive sequentially',
+              file=sys.stderr)
+        output.seek(0)
+        output.truncate()
+        return download_archive(opener, url, output, deadline=deadline)
+    output.seek(size)
+
+
+def download_archive(opener, url, output, *, deadline=None, range_end=None,
+                     full_size=None, validator=None, cancel=None, address_offset=0):
     """Download bounded ranges; the caller verifies the complete archive SHA."""
-    limit = 768 * 1024 * 1024
+    limit = ARCHIVE_LIMIT
     segment = 8 * 1024 * 1024
     failures = 0
     interruptions = 0
-    deadline = time.monotonic() + 30 * 60
-    full_size = None
-    validator = None
+    deadline = deadline or time.monotonic() + ARCHIVE_DEADLINE
     logged = output.tell()
     transport = _ArchiveHTTPSHandler()
+    transport.address_offset = address_offset
     opener.add_handler(transport)
     for _request in range(1024):
+        if cancel and cancel.is_set():
+            return
         if time.monotonic() >= deadline:
-            raise OSError('original archive download exceeded its 30-minute deadline')
+            raise _ArchiveDownloadError('original archive download exceeded its 45-minute deadline')
         offset = output.tell()
-        end = min(offset + segment, limit) - 1
+        end = min(offset + segment, range_end or limit) - 1
         if offset < 0 or offset >= limit:
             raise ValueError('invalid original archive offset')
-        request = urllib.request.Request(url, headers={
-            'User-Agent': 'WeTypeX runtime download',
-            'Accept-Encoding': 'identity',
-            'Range': 'bytes=%d-%d' % (offset, end),
-        })
-        if offset and validator:
-            request.add_header('If-Range', validator)
+        request = _archive_request(url, offset, end, validator)
         opener.archive_last_host = urllib.parse.urlsplit(url).hostname
         try:
             with opener.open(request, timeout=45) as response:
@@ -181,6 +287,8 @@ def download_archive(opener, url, output):
                         raise ValueError('original archive changed during download')
                     full_size = size
                 elif response.status == 200:
+                    if range_end is not None:
+                        raise _ArchiveDownloadError('original archive server did not honor parallel ranges')
                     # Range is optional. A full response replaces the prefix;
                     # it must never be appended to previously downloaded data.
                     output.seek(0)
@@ -194,15 +302,19 @@ def download_archive(opener, url, output):
                     raise ValueError('unexpected original archive response')
                 if expected is not None and not (0 < expected <= limit):
                     raise ValueError('original archive exceeds its size limit')
-                tag = response.headers.get('ETag', '')
-                if re.fullmatch(r'"[\x21\x23-\x7e]*"', tag):
+                tag = _archive_etag(response)
+                if range_end is not None and tag != validator:
+                    raise ValueError('original archive validator changed during parallel download')
+                if tag:
                     if response.status == 206 and validator and validator != tag:
                         raise ValueError('original archive validator changed during download')
                     validator = tag
                 total = offset
-                transfer_start = progress_time = time.monotonic()
+                progress_time = time.monotonic()
                 progress_bytes = total
                 while True:
+                    if cancel and cancel.is_set():
+                        return
                     # read() can keep filling its buffer indefinitely while
                     # tiny packets arrive. read1() returns after one I/O.
                     block = response.read1(256 * 1024)
@@ -214,23 +326,19 @@ def download_archive(opener, url, output):
                     output.write(block)
                     now = time.monotonic()
                     if now >= deadline:
-                        raise OSError('original archive download exceeded its 30-minute deadline')
+                        raise _ArchiveDownloadError('original archive download exceeded its 45-minute deadline')
                     if now - progress_time >= 30:
                         if total - progress_bytes < 256 * 1024:
                             raise socket.timeout('original archive download made no useful progress')
                         progress_time, progress_bytes = now, total
-                    # A trickling connection never reaches the socket timeout.
-                    # Keep its received prefix and reconnect to another address.
-                    if response.status == 206 and now - transfer_start >= 30 and total < expected:
-                        raise socket.timeout('original archive range transfer exceeded 30 seconds')
-                    if total - logged >= 32 * 1024 * 1024:
+                    if range_end is None and total - logged >= 32 * 1024 * 1024:
                         print('Original archive downloaded: %d MiB' % (total // (1024 * 1024)),
                               file=sys.stderr)
                         logged = total
                 if expected is not None and total < expected:
                     raise http.client.IncompleteRead(b'', expected - total)
                 failures = 0
-                if full_size is None or total == full_size:
+                if total == range_end or full_size is None or total == full_size:
                     return
                 # A complete 206 segment is success, not an interrupted
                 # download. Continue from its end without spending a retry.
@@ -242,7 +350,7 @@ def download_archive(opener, url, output):
                     isinstance(error.reason, ssl.SSLCertVerificationError)):
                 raise
             if isinstance(error, urllib.error.HTTPError):
-                if error.code == 416 and offset:
+                if error.code == 416 and offset and range_end is None:
                     output.seek(0)
                     output.truncate()
                     full_size, validator = None, None
@@ -253,7 +361,7 @@ def download_archive(opener, url, output):
             # counter on a large archive. The overall deadline still bounds it.
             failures = 0 if output.tell() - offset >= 256 * 1024 else failures + 1
             if failures >= 6:
-                raise OSError('original archive download failed after six attempts without useful progress: ' + str(error)) from error
+                raise _ArchiveDownloadError('original archive download failed after six attempts without useful progress: ' + str(error)) from error
             transport.address_offset += 1
             if not isinstance(error, urllib.error.HTTPError):
                 transport.ipv4 = True

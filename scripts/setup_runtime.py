@@ -435,7 +435,9 @@ UI_REQUIRED=['icons/input.svg','icons/icon_windows_close_btn.svg',
                      'transfer-images/img_connection_pc_to_phone.png']
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__)
+    ap=argparse.ArgumentParser(description=__doc__, epilog=(
+        'For slow downloads, import pinned original ZIPs with --cache-archive FILE, '
+        'then run --update. See docs/runtime-updates.md for offline setup.'))
     ap.add_argument('--archive',type=pathlib.Path,help='Verified original archive; cached for future reuse')
     ap.add_argument('--download',action='store_true',help='Download missing verified original archives')
     ap.add_argument('--accept-upstream-license',action='store_true')
