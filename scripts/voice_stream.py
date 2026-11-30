@@ -264,6 +264,28 @@ def microphone_command(config):
     raise RuntimeError('需要支持原始音频的 pw-record、parec 或 FFmpeg')
 
 
+def open_file_capture(path, realtime, log):
+    if ffmpeg := shutil.which('ffmpeg'):
+        command = [ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error']
+        if realtime:
+            command += ['-re']
+        command += ['-protocol_whitelist', 'file,pipe', '-i', path,
+                    '-f', 's16le', '-ar', '16000', '-ac', '1', 'pipe:1']
+        return subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log)
+    if gstreamer := shutil.which('gst-launch-1.0'):
+        # Use a local, seekable descriptor. Neither the filename nor a URI is
+        # interpreted as part of the GStreamer pipeline.
+        with open(path, 'rb') as audio:
+            return subprocess.Popen(
+                [gstreamer, '-q', 'filesrc', 'location=/proc/self/fd/0', '!',
+                 'decodebin', 'caps=audio/x-raw', '!', 'audioconvert', '!',
+                 'audioresample', '!',
+                 'audio/x-raw,format=S16LE,rate=16000,channels=1,layout=interleaved',
+                 '!', 'fdsink', 'fd=1', 'sync=' + str(bool(realtime)).lower()],
+                stdin=audio, stdout=subprocess.PIPE, stderr=log)
+    raise RuntimeError('音频文件转写需要 FFmpeg 或 GStreamer（含对应格式的解码插件）')
+
+
 class Backend:
     def __init__(self, owner):
         self.owner = owner
@@ -637,14 +659,11 @@ class Job:
             recording_log = (VOICE / 'capture.log').open('wb')
             if self.request.get('file'):
                 self.capture_backend = 'file'
-                command = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error']
-                if self.request.get('realtime'):
-                    command += ['-re']
-                command += ['-protocol_whitelist', 'file,pipe', '-i', self.request['file'],
-                            '-f', 's16le', '-ar', '16000', '-ac', '1', 'pipe:1']
+                self.capture = open_file_capture(
+                    self.request['file'], self.request.get('realtime'), recording_log)
             else:
                 self.capture_backend, command = microphone_command(self.config)
-            self.capture = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=recording_log)
+                self.capture = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=recording_log)
             self.timing['capture_started_ms'] = round((time.monotonic() - self.since) * 1000)
             self.timing['capture_from_key_ms'] = round((time.monotonic() - self.requested) * 1000)
             self.owner.publish(self, 'recording', self.text)
@@ -676,6 +695,8 @@ class Job:
                 return
             status = self.capture.wait(timeout=2)
             if not self.stopped.is_set() and status != 0:
+                if self.request.get('file'):
+                    raise RuntimeError('无法解码音频文件，请检查文件格式、解码插件和 voice/capture.log')
                 raise RuntimeError('无法采集音频，请检查麦克风和 voice/capture.log')
             self.stop_capture()
             self.stop_sent = True

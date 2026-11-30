@@ -157,6 +157,8 @@ fcitx5-wetypex-voice transcribe /path/to/recording.wav
 
 加上 `--realtime --verbose` 可按音频实际时长送入并查看中间状态。`fcitx5-wetypex-account voice-file recording.opus` 使用同一引擎。
 
+文件解码优先使用 FFmpeg。系统没有 FFmpeg 时，可使用 `gst-launch-1.0` 和对应格式的 GStreamer 解码插件。RHEL 系发行版可安装 `gstreamer1`、`gstreamer1-plugins-base` 和 `gstreamer1-plugins-good`，再按文件格式补充所需解码插件。
+
 文件转写遵循当前选择的识别方式；加上 `--traditional` 输出繁体。离线单次输入上限为十分钟，达到时自动结束并保留已识别结果，可再启动下一段。腾讯模型的 `WETYPE_LOCAL_VOICE_CPU=scalar` 可用于排查旧 x86 CPU 的兼容性，通常保持自动选择即可。
 
 文件超过上限时结果包含 `truncated: true`、`limit_reached: true` 与 `reason: duration_limit`，同时向标准错误输出提示；需要完整转写时请先分段。
@@ -165,7 +167,7 @@ fcitx5-wetypex-voice transcribe /path/to/recording.wav
 
 | 文件 | 内容 |
 | --- | --- |
-| `capture.log` | 录音进程错误 |
+| `capture.log` | 录音或文件解码进程错误 |
 | `backend.log` | 原版语音宿主错误 |
 | `local-backend.log` | 本地解码器错误 |
 | `daemon.log` | 控制服务日志 |

@@ -75,7 +75,7 @@ overrides:
       - fontconfig
       - libwayland-client
       - pipewire-utils
-      - /usr/bin/ffmpeg
+      - (/usr/bin/ffmpeg or (/usr/bin/gst-launch-1.0 and gstreamer1-plugins-base and gstreamer1-plugins-good))
       - /usr/bin/opencc
       - wl-clipboard
       - libnotify
