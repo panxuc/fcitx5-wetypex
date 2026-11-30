@@ -6,13 +6,13 @@
 
 ## 构建和绑定
 
-源码构建时启用 `-DWETYPE_VOICE_PAD=ON`。X11 悬浮条需要 Cairo、Fontconfig、X11、Xrender、Xext 和 Xinerama 的开发包。Wayland 悬浮条还需要与 Qt 版本匹配的 LayerShellQt。Sway 上屏通道需要 `wayland-scanner` 和 xkbcommon 开发包。
+源码构建时启用 `-DWETYPE_VOICE_PAD=ON`。X11 悬浮条需要 Cairo、Fontconfig、X11、Xrender、Xext 和 Xinerama 的开发包。Wayland 悬浮条需要与 Qt 版本匹配的 LayerShellQt 开发包和运行时插件。Sway 上屏通道需要 `wayland-scanner` 和 xkbcommon 开发包。
 
 | 桌面 | 运行依赖 |
 | --- | --- |
 | X11 | `xdotool` 和 `xprop` |
 | Sway Wayland | `swaymsg` 和支持 data-control 的 `wl-copy` |
-| KDE Plasma Wayland | `kdotool`、已在当前会话运行的 keymapper、支持 data-control 的 `wl-copy` |
+| KDE Plasma 6 Wayland | `kdotool`、运行中的 `keymapperd` 和当前会话中的 `keymapper`、wl-clipboard 2.3 或更新版本 |
 
 在桌面的全局快捷键设置里绑定下面的命令，例如 `Ctrl+F11`。如果 Moonlight 独占键盘，可以通过已经配置好的 keymapper 绑定。
 
