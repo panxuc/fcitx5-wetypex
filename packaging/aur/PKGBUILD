@@ -1,8 +1,8 @@
 # Maintainer: panxuc <https://github.com/panxuc>
 
 pkgname=fcitx5-wetypex
-pkgver=3.0.1.684
-pkgrel=10
+pkgver=3.0.2.689
+pkgrel=1
 _source_revision=${pkgrel%%.*}
 pkgdesc="Native Linux compatibility layer for WeType on Fcitx5"
 arch=('x86_64' 'aarch64')
