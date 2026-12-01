@@ -59,6 +59,9 @@
 #include <utility>
 #include <vector>
 extern char **environ;
+// Defined in wetype_caps.cpp so the X11 headers stay out of this file.
+// X.h's None macro would otherwise rewrite VMenu::None.
+std::optional<bool> wetypeQueryCapsLock();
 namespace {
 using namespace fcitx;
 template <typename Context, typename Flag, typename = void>
@@ -278,6 +281,13 @@ struct State : InputContextProperty {
        vMode = false, vCalculator = false;
   std::optional<bool> englishPunctuation;
   bool languageInitialized = false;
+  // One announcement per input box. Switching desktops focuses it again, and
+  // that must not repeat the popup.
+  bool activationAnnounced = false;
+  // Focus announcement stays in the input panel until the user types. The
+  // engine's "open" reply redraws that panel and would otherwise clear it.
+  bool modeInfoHold = false;
+  bool modeInfoAwaitCursor = false;
   uint32_t physicalModifiers = 0;
   std::set<KeySym> heldModifierKeys;
   uint8_t pressedShifts = 0;
@@ -367,6 +377,8 @@ class WeType : public InputMethodEngineV2 {
   Instance *instance_;
   wetype::WeChatEmoticons wechatEmoticons_{WETYPE_WECHAT_EMOTICONS};
   bool wechatFont_ = wetype_emoji::originalFontAvailable();
+  bool capsLock_ = false;
+  uint64_t capsToggleAt_ = 0;
   uint64_t nextId_ = 0;
   FactoryFor<State> factory_;
   SimpleAction settingsAction_;
@@ -399,6 +411,7 @@ class WeType : public InputMethodEngineV2 {
   std::unique_ptr<EventSourceTime> timer_, cursorTimer_;
   std::unique_ptr<HandlerTableEntry<EventHandler>> languageModifierWatcher_;
   std::unique_ptr<HandlerTableEntry<EventHandler>> surroundingWatcher_;
+  std::unique_ptr<HandlerTableEntry<EventHandler>> cursorInfoWatcher_;
   bool ready_ = false, failed_ = false, backendUpdates_ = false;
   uint64_t activity_ = 0;
   uint64_t restartAt_ = 0, restartBackoff_ = 250000;
@@ -2968,7 +2981,10 @@ class WeType : public InputMethodEngineV2 {
       aux = Text("计算：输入表达式，空格选取结果");
     else if (s->preedit == "v" && pendingVPrefix(s))
       aux = Text("空格打开快捷工具，继续输入英文或计算式；Enter 输入 v");
-    ic->inputPanel().setAuxUp(aux);
+    // An empty aux here is the normal candidate strip. While a focus
+    // announcement is on screen, keep that text instead of erasing it.
+    if (!(aux.empty() && s->modeInfoHold))
+      ic->inputPanel().setAuxUp(aux);
     const std::string displayed =
         voice ? std::string{}
         : !s->numericPreview.empty() ? s->numericPreview
@@ -3741,6 +3757,22 @@ public:
             key.filterAndAccept();
           }
         });
+    cursorInfoWatcher_ = instance_->watchEvent(
+        EventType::InputContextCursorRectChanged, EventWatcherPhase::Default,
+        [this](Event &event) {
+          auto *ic = static_cast<InputContextEvent &>(event).inputContext();
+          const auto *entry = instance_->inputMethodEntry(ic);
+          if (!entry || entry->uniqueName() != "wetypex")
+            return;
+          auto *s = state(ic);
+          if (!s->modeInfoAwaitCursor || !s->modeInfoHold || !s->active ||
+              !ic->hasFocus() || ic->cursorRect().isEmpty())
+            return;
+          // The caret position often arrives just after focus. Show once,
+          // at that position, instead of waiting out a fixed delay.
+          s->modeInfoAwaitCursor = false;
+          showModeInfo(instance_, ic, modeDescription(s));
+        });
     surroundingWatcher_ = instance_->watchEvent(
         EventType::InputContextSurroundingTextUpdated, EventWatcherPhase::Default,
         [this](Event &event) {
@@ -3842,13 +3874,15 @@ public:
   }
   std::string subModeIconImpl(const InputMethodEntry &, InputContext &ic) override {
     const auto *s = state(&ic);
-    return s->english ? "fcitx5-wetypex-en"
-                      : s->traditional ? "fcitx5-wetypex-traditional"
-                                       : "fcitx5-wetypex-zh";
+    // Only this input method's status icon. Idle stays Fcitx's own keyboard icon.
+    if (capsLock_)
+      return "fcitx5-wetypex-label-en";
+    if (s->english)
+      return "fcitx5-wetypex-label-a";
+    return "fcitx5-wetypex-label-zh";
   }
   std::string subModeLabelImpl(const InputMethodEntry &, InputContext &ic) override {
-    const auto *s = state(&ic);
-    return s->english ? "英" : s->traditional ? "繁" : "中";
+    return inputTypeText(state(&ic));
   }
   const Configuration *
   getConfigForInputMethod(const InputMethodEntry &) const override {
@@ -3927,6 +3961,7 @@ public:
     cancelVoice();
     languageModifierWatcher_.reset();
     surroundingWatcher_.reset();
+    cursorInfoWatcher_.reset();
     cursorTimer_.reset();
     timer_.reset();
     stop();
@@ -3966,10 +4001,28 @@ public:
     ic->statusArea().addAction(StatusGroup::InputMethod, &settingsAction_);
     if (ic->capabilityFlags().test(CapabilityFlag::Password))
       return;
-    primeVoice();
     panel(ic, current);
+    // Announce before the engine open and the Caps Lock query. Both can take
+    // long enough that the status otherwise appears after the click. The same
+    // box keeps this announcement: a later focus, including a desktop switch,
+    // only refreshes the tray icon.
+    const bool announce = !current->activationAnnounced;
+    if (announce) {
+      modeChanged(ic, current);
+      current->activationAnnounced = true;
+    } else
+      showInputType(ic, current);
+    primeVoice();
     send(ic, "open");
-    modeChanged(ic, current, false);
+    if (const auto locked = readCapsLock()) {
+      if (*locked != capsLock_) {
+        capsLock_ = *locked;
+        if (announce)
+          modeChanged(ic, current);
+        else
+          showInputType(ic, current);
+      }
+    }
   }
   void reset(const InputMethodEntry &, InputContextEvent &e) override {
     auto *ic = e.inputContext();
@@ -4064,6 +4117,10 @@ public:
       return;
     }
     s->active = false;
+    // Drop a finished announcement so mapping the window again, for example
+    // after a desktop switch, cannot show the same status a second time.
+    s->modeInfoHold = false;
+    s->modeInfoAwaitCursor = false;
     reset(entry, e);
     if (child_ > 0)
       send(e.inputContext(), "close");
@@ -4197,17 +4254,36 @@ public:
            key.checkKeyList(instance_->globalConfig().defaultNextCandidate());
   }
   std::string modeDescription(const State *s) const {
-    return std::string(s->english ? "英文" : "中文") +
+    const bool upper = capsLock_;
+    const bool latin = s->english || upper;
+    return std::string(latin ? "英文" : "中文") +
+           (latin ? (upper ? " · 大写" : " · 小写") : "") +
            (s->traditional ? " · 繁体" : " · 简体") +
            (s->fullWidth ? " · 全角" : " · 半角") +
            (s->english || (!s->fullWidth && englishPunctuation(s))
                 ? " · 英文标点" : " · 中文标点");
   }
+  std::string inputTypeText(const State *s) const {
+    // Lowercase English is "a". Caps Lock is the uppercase "A".
+    if (capsLock_)
+      return "A";
+    if (s->english)
+      return "a";
+    return "中";
+  }
+  static std::optional<bool> readCapsLock() { return wetypeQueryCapsLock(); }
+  void showInputType(InputContext *ic, State *) {
+    ic->updateUserInterface(UserInterfaceComponent::StatusArea);
+  }
   void modeChanged(InputContext *ic, State *s, bool notify = true) {
     ic->updateUserInterface(UserInterfaceComponent::StatusArea);
     if (notify && s->active && ic->hasFocus() &&
-        !ic->capabilityFlags().test(CapabilityFlag::Password))
+        !ic->capabilityFlags().test(CapabilityFlag::Password)) {
+      s->modeInfoHold = true;
+      // Show now, then once more when the caret position arrives.
+      s->modeInfoAwaitCursor = true;
       showModeInfo(instance_, ic, modeDescription(s));
+    }
   }
   void switchLanguage(InputContext *ic, State *s) {
     flushNumericPreview(ic, s);
@@ -4317,6 +4393,33 @@ public:
     }
     if (!s->active || ic->capabilityFlags().test(CapabilityFlag::Password))
       return;
+    // Typing replaces the focus announcement. Caps Lock sets it again below.
+    s->modeInfoHold = false;
+    if (sym == FcitxKey_Caps_Lock) {
+      // key() is normalized and drops the Caps Lock bit, so it always looks
+      // unlocked and every press was treated as turning the lock on. rawKey()
+      // still has the lock from before this press. The release event keeps
+      // that old bit too; the server has applied the toggle by then.
+      if (!e.rawKey().states().test(KeyState::Repeat)) {
+        const auto time = now(CLOCK_MONOTONIC);
+        if (!e.isRelease()) {
+          if (!capsToggleAt_ || time > capsToggleAt_ + 250000) {
+            capsLock_ = !e.rawKey().states().test(KeyState::CapsLock);
+            capsToggleAt_ = time;
+            showInputType(ic, s);
+          }
+        } else {
+          if (const auto locked = readCapsLock())
+            capsLock_ = *locked;
+          else
+            capsLock_ = !e.rawKey().states().test(KeyState::CapsLock);
+          capsToggleAt_ = time;
+          modeChanged(ic, s);
+        }
+      }
+      return;
+    }
+    capsLock_ = e.rawKey().states().test(KeyState::CapsLock);
     ScopedRestore<const KeyEvent *> restoreKey(currentKeyEvent_);
     currentKeyEvent_ = &e;
     PassedKeyTracker track{this, ic, s, e};

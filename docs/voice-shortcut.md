@@ -75,13 +75,13 @@
 当前这包在打包那台电脑上：
 
 ```text
-dist/debian/fcitx5-wetypex_3.0.1.684-10_amd64.deb
+dist/debian/fcitx5-wetypex_3.0.1.684-11_amd64.deb
 ```
 
 把它复制到目标电脑后安装。`apt` 会装上包里声明的依赖，包括 Fcitx5、Bubblewrap、PipeWire 和 FFmpeg：
 
 ```bash
-sudo apt install ./fcitx5-wetypex_3.0.1.684-10_amd64.deb
+sudo apt install ./fcitx5-wetypex_3.0.1.684-11_amd64.deb
 ```
 
 粘贴和窗口判断还要用这三个程序，deb 的依赖里没有它们：
