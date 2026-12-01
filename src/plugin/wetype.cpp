@@ -5144,6 +5144,21 @@ public:
     }
     if (commandModifiers)
       return;
+    if (composing && s->editableBegin && !s->vMode &&
+        *config_.input->mode != wetype_config::InputMode::Wubi &&
+        (sym == FcitxKey_BackSpace || sym == FcitxKey_Delete)) {
+      // The engine may restore a selected segment to pinyin. Wait for that
+      // state before editing again or interpreting a candidate number.
+      const bool backward = sym == FcitxKey_BackSpace;
+      if ((backward || s->cursor < s->preedit.size()) &&
+          send(ic, backward ? "backspace" : "delete")) {
+        s->selectionPending = true;
+        ic->inputPanel().setCandidateList(nullptr);
+        panel(ic, s);
+      }
+      e.filterAndAccept();
+      return;
+    }
     if (composing && sym == FcitxKey_BackSpace) {
       s->cursor = std::min(s->cursor, s->preedit.size());
       if (s->cursor) {

@@ -97,6 +97,7 @@ struct ServiceSession {
   std::string preedit, selected;
   size_t cursor = 0;
   std::string pendingRaw, displayPreedit;
+  size_t pendingSelectedSize = 0, pendingCursor = 0;
   size_t displayCursor = 0;
   std::vector<size_t> cursorStops;
   unsigned pending = 0;
@@ -111,6 +112,14 @@ struct ServiceSession {
   std::deque<PublishedCandidates> published;
   std::vector<std::string> commits;
 };
+static void clear_pending_input(ServiceSession &s) {
+  s.pendingRaw.clear();
+  s.pendingSelectedSize = 0;
+  s.pendingCursor = 0;
+  s.displayPreedit.clear();
+  s.displayCursor = 0;
+  s.cursorStops.clear();
+}
 // Caller holds the session mutex. Retain the exact candidate IDs sent to the
 // client so a cloud refresh cannot change the meaning of a displayed rank.
 static void publish_service_candidates(ServiceSession &s) {
@@ -281,7 +290,7 @@ static void service_listener(uint64_t, int32_t *types, void **payloads,
       unsigned pending = 0;
       std::string raw, display;
       std::vector<size_t> stops{0};
-      size_t displayCursor = 0;
+      size_t selectedSize = 0, rawCursor = 0, displayCursor = 0;
       bool hasCursor = false;
       while (node && pending < 4096) {
         ++pending;
@@ -298,8 +307,11 @@ static void service_listener(uint64_t, int32_t *types, void **payloads,
           // PendingInputSelectedText (type 0) contributes a stop for each
           // selected character. ExactlyMatched text is divided by explicit
           // Separator nodes instead.
-          if (type == 0)
+          if (type == 0) {
+            if (begin == selectedSize)
+              selectedSize = raw.size();
             append_utf8_stops(stops, value, begin);
+          }
         } else if (type == 2 || type == 4 || type == 5) {
           // Deletion/replacement/exchange records retain the user's original
           // byte at +24 for display; their synthetic correction is not shown.
@@ -315,6 +327,7 @@ static void service_listener(uint64_t, int32_t *types, void **payloads,
           if (*(unsigned char *)((char *)node + 24) == '\'')
             raw.push_back('\'');
         } else if (type == 7) {
+          rawCursor = raw.size();
           displayCursor = display.size();
           hasCursor = true;
         }
@@ -324,6 +337,8 @@ static void service_listener(uint64_t, int32_t *types, void **payloads,
         _exit(89);
       s.pending = pending;
       s.pendingRaw = std::move(raw);
+      s.pendingSelectedSize = selectedSize;
+      s.pendingCursor = hasCursor ? rawCursor : s.pendingRaw.size();
       s.displayPreedit = std::move(display);
       s.displayCursor = hasCursor ? displayCursor : s.displayPreedit.size();
       s.cursorStops = std::move(stops);
@@ -335,6 +350,20 @@ static void service_listener(uint64_t, int32_t *types, void **payloads,
     if (s.transport && std::this_thread::get_id() != s.serviceThread)
       s.transport->notify();
   }
+}
+static void service_drop_last(ServiceSession &s, bool selectedPinyin) {
+  ((bool (*)(uint64_t, uint8_t, const void *, uint32_t))syms.at(
+      "_wxime_drop_last"))(s.engine, 1, nullptr, 0);
+  if (!selectedPinyin)
+    return;
+  // The first native deletion after a partial choice can undo that choice
+  // and restore its spelling. The pending-input list owns both parts now.
+  std::lock_guard<std::mutex> lock(s.mutex);
+  const auto selected = std::min(s.pendingSelectedSize, s.pendingRaw.size());
+  s.selected = s.pendingRaw.substr(0, selected);
+  s.preedit = s.pendingRaw.substr(selected);
+  s.cursor =
+      std::clamp(s.pendingCursor, selected, s.pendingRaw.size()) - selected;
 }
 static bool service_select(ServiceSession &s, unsigned rank,
                            int64_t expected = -1) {
@@ -376,10 +405,7 @@ static bool service_select(ServiceSession &s, unsigned rank,
       s.preedit.clear();
       s.selected.clear();
       s.cursor = 0;
-      s.pendingRaw.clear();
-      s.displayPreedit.clear();
-      s.displayCursor = 0;
-      s.cursorStops.clear();
+      clear_pending_input(s);
     }
   }
   if (finishVMode) {
@@ -394,10 +420,7 @@ static bool service_select(ServiceSession &s, unsigned rank,
     s.preedit.clear();
     s.selected.clear();
     s.cursor = 0;
-    s.pendingRaw.clear();
-    s.displayPreedit.clear();
-    s.displayCursor = 0;
-    s.cursorStops.clear();
+    clear_pending_input(s);
     s.candidates.clear();
     ++s.revision;
   }
@@ -420,10 +443,7 @@ static void service_snapshot(ServiceSession &s, json_object *response) {
     s.preedit.clear();
     s.selected.clear();
     s.cursor = 0;
-    s.pendingRaw.clear();
-    s.displayPreedit.clear();
-    s.displayCursor = 0;
-    s.cursorStops.clear();
+    clear_pending_input(s);
   }
   if (!s.vMode && s.preedit.empty() && s.selected.empty() &&
       !s.predicting && !s.candidates.empty()) {
@@ -779,10 +799,7 @@ static void service_loop() {
         s.preedit.clear();
         s.selected.clear();
         s.cursor = 0;
-        s.pendingRaw.clear();
-        s.displayPreedit.clear();
-        s.displayCursor = 0;
-        s.cursorStops.clear();
+        clear_pending_input(s);
         s.candidates.clear();
       } else if (op == "key") {
         auto key = wire::str(request.get(), "key");
@@ -824,10 +841,7 @@ static void service_loop() {
           s.preedit.clear();
           s.selected.clear();
           s.cursor = 0;
-          s.pendingRaw.clear();
-          s.displayPreedit.clear();
-          s.displayCursor = 0;
-          s.cursorStops.clear();
+          clear_pending_input(s);
           s.pending = 0;
           s.candidates.clear();
         }
@@ -845,11 +859,14 @@ static void service_loop() {
                          : key));
         }
       } else if (op == "backspace") {
-        if (s.cursor && !s.preedit.empty()) {
-          s.cursor = std::min(s.cursor, s.preedit.size());
+        const bool selectedPinyin =
+            !s.selected.empty() && !s.keyboard && !s.vMode;
+        s.cursor = std::min(s.cursor, s.preedit.size());
+        if (selectedPinyin)
+          service_drop_last(s, true);
+        else if (s.cursor) {
           s.preedit.erase(--s.cursor, 1);
-          ((void (*)(uint64_t, uint8_t, const void *, uint32_t))syms.at(
-              "_wxime_drop_last"))(s.engine, 1, nullptr, 0);
+          service_drop_last(s, false);
         }
       } else if (op == "move") {
         auto position = wire::number(request.get(), "cursor", -1);
@@ -865,15 +882,18 @@ static void service_loop() {
       } else if (op == "delete") {
         s.cursor = std::min(s.cursor, s.preedit.size());
         if (s.cursor < s.preedit.size()) {
+          const bool selectedPinyin =
+              !s.selected.empty() && !s.keyboard && !s.vMode;
           ((void (*)(uint64_t, uint32_t))syms.at(
               "_wxime_reset_internal_cursor"))(
               s.engine, uint32_t(s.preedit.size() - s.cursor - 1));
-          ((void (*)(uint64_t, uint8_t, const void *, uint32_t))syms.at(
-              "_wxime_drop_last"))(s.engine, 1, nullptr, 0);
-          s.preedit.erase(s.cursor, 1);
-          ((void (*)(uint64_t, uint32_t))syms.at(
-              "_wxime_reset_internal_cursor"))(
-              s.engine, uint32_t(s.preedit.size() - s.cursor));
+          service_drop_last(s, selectedPinyin);
+          if (!selectedPinyin) {
+            s.preedit.erase(s.cursor, 1);
+            ((void (*)(uint64_t, uint32_t))syms.at(
+                "_wxime_reset_internal_cursor"))(
+                s.engine, uint32_t(s.preedit.size() - s.cursor));
+          }
         }
       } else if (op == "select") {
         auto expected = wire::number(request.get(), "revision", -1);
@@ -889,10 +909,7 @@ static void service_loop() {
         s.preedit.clear();
         s.selected.clear();
         s.cursor = 0;
-        s.pendingRaw.clear();
-        s.displayPreedit.clear();
-        s.displayCursor = 0;
-        s.cursorStops.clear();
+        clear_pending_input(s);
         s.candidates.clear();
         if (op == "raw" && !raw.empty())
           s.commits.push_back(raw);
