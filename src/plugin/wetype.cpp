@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <cwchar>
 #include <fcitx-utils/capabilityflags.h>
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/key.h>
@@ -59,9 +60,6 @@
 #include <utility>
 #include <vector>
 extern char **environ;
-// Defined in wetype_caps.cpp so the X11 headers stay out of this file.
-// X.h's None macro would otherwise rewrite VMenu::None.
-std::optional<bool> wetypeQueryCapsLock();
 namespace {
 using namespace fcitx;
 template <typename Context, typename Flag, typename = void>
@@ -281,13 +279,7 @@ struct State : InputContextProperty {
        vMode = false, vCalculator = false;
   std::optional<bool> englishPunctuation;
   bool languageInitialized = false;
-  // One announcement per input box. Switching desktops focuses it again, and
-  // that must not repeat the popup.
-  bool activationAnnounced = false;
-  // Focus announcement stays in the input panel until the user types. The
-  // engine's "open" reply redraws that panel and would otherwise clear it.
-  bool modeInfoHold = false;
-  bool modeInfoAwaitCursor = false;
+  bool capsLock = false, capsLockFromDisplay = false;
   uint32_t physicalModifiers = 0;
   std::set<KeySym> heldModifierKeys;
   uint8_t pressedShifts = 0;
@@ -339,6 +331,56 @@ static void clearDisplayState(State *state) {
   state->editableBegin = 0;
   state->cursorStops.clear();
 }
+
+static std::string candidatePreview(std::string_view text, int maxColumns) {
+  // Bound display work even when the phrase contains many zero-width marks.
+  constexpr size_t maxBytes = 256;
+  std::string preview;
+  preview.reserve(std::min(text.size(), maxBytes));
+  int columns = 0;
+  size_t cluster = 0;
+  bool afterJoiner = false, firstRegionalIndicator = false;
+  for (auto at = text.begin(); at != text.end();) {
+    uint32_t scalar;
+    const auto next = utf8::getNextChar(at, text.end(), &scalar);
+    if (!utf8::isValidChar(scalar))
+      break;
+    const bool space = scalar < 0x20 || (scalar >= 0x7f && scalar < 0xa0) ||
+                       scalar == 0x2028 || scalar == 0x2029;
+    const bool joiner = scalar == 0x200d;
+    const bool variation = (scalar >= 0xfe00 && scalar <= 0xfe0f) ||
+                           (scalar >= 0xe0100 && scalar <= 0xe01ef);
+    const int measured = joiner || variation
+                             ? 0
+                             : (scalar < 0x7f || space ? 1 : wcwidth(wchar_t(scalar)));
+    const int width = measured < 0 ? 2 : measured;
+    const bool regionalIndicator = scalar >= 0x1f1e6 && scalar <= 0x1f1ff;
+    const bool continuation = width == 0 || afterJoiner ||
+        (scalar >= 0x1f3fb && scalar <= 0x1f3ff) ||
+        (regionalIndicator && firstRegionalIndicator);
+    if (!continuation)
+      cluster = preview.size();
+    if (columns + width > maxColumns ||
+        preview.size() + size_t(next - at) > maxBytes) {
+      preview.resize(cluster);
+      break;
+    }
+    if (space)
+      preview += ' ';
+    else
+      preview.append(at, next);
+    columns += width;
+    if (next == text.end())
+      return preview;
+    afterJoiner = joiner;
+    firstRegionalIndicator = regionalIndicator && !firstRegionalIndicator;
+    at = next;
+  }
+  if (!text.empty())
+    preview += "…";
+  return preview;
+}
+
 class Word : public CandidateWord {
   WeType *engine_;
   unsigned index_;
@@ -377,13 +419,14 @@ class WeType : public InputMethodEngineV2 {
   Instance *instance_;
   wetype::WeChatEmoticons wechatEmoticons_{WETYPE_WECHAT_EMOTICONS};
   bool wechatFont_ = wetype_emoji::originalFontAvailable();
-  bool capsLock_ = false;
-  uint64_t capsToggleAt_ = 0;
   uint64_t nextId_ = 0;
   FactoryFor<State> factory_;
   SimpleAction settingsAction_;
   Connection settingsConnection_;
   Connection commitFilterConnection_;
+#if defined(WETYPE_HAVE_XKB_STATE_MASK)
+  Connection xkbStateConnection_;
+#endif
   bool spacingBypass_ = false;
   template <typename T> struct ScopedRestore {
     T &value;
@@ -411,7 +454,6 @@ class WeType : public InputMethodEngineV2 {
   std::unique_ptr<EventSourceTime> timer_, cursorTimer_;
   std::unique_ptr<HandlerTableEntry<EventHandler>> languageModifierWatcher_;
   std::unique_ptr<HandlerTableEntry<EventHandler>> surroundingWatcher_;
-  std::unique_ptr<HandlerTableEntry<EventHandler>> cursorInfoWatcher_;
   bool ready_ = false, failed_ = false, backendUpdates_ = false;
   uint64_t activity_ = 0;
   uint64_t restartAt_ = 0, restartBackoff_ = 250000;
@@ -2298,8 +2340,11 @@ class WeType : public InputMethodEngineV2 {
       } else
         voicePhase_.clear();
       panel(ic, s);
-      // voice_card.py pastes the final text, so it also lands where no input
-      // context is focused. Committing here would insert it a second time.
+      if (phase == "final" && !text.empty()) {
+        spacingBypass_ = true;
+        ic->commitString(text);
+        spacingBypass_ = false;
+      }
     } else
       panel(ic, s);
   }
@@ -2327,6 +2372,10 @@ class WeType : public InputMethodEngineV2 {
     updateVMenu(ic, s);
     panel(ic, s);
   }
+  int candidatePreviewColumns() const {
+    // In a horizontal list several previews share the width of one row.
+    return vertical_ ? 64 : std::clamp(160 / pageSize_, 18, 40);
+  }
   void updateVMenu(InputContext *ic, State *s) {
     auto list = std::make_unique<CommonCandidateList>();
     list->setPageSize(pageSize_);
@@ -2338,18 +2387,10 @@ class WeType : public InputMethodEngineV2 {
                               : KeyList{});
     list->setLayoutHint(vertical_ ? CandidateLayoutHint::Vertical
                                   : CandidateLayoutHint::Horizontal);
+    const int previewColumns = candidatePreviewColumns();
     for (size_t i = 0; i < std::min<size_t>(s->vMenuEntries.size(), 5000);
          ++i) {
-      const auto &text = s->vMenuEntries[i].first;
-      size_t end = std::min<size_t>(text.size(), 120);
-      while (end < text.size() && end &&
-             (static_cast<unsigned char>(text[end]) & 0xc0) == 0x80)
-        --end;
-      auto display = text.substr(0, end);
-      std::replace(display.begin(), display.end(), '\n', ' ');
-      std::replace(display.begin(), display.end(), '\r', ' ');
-      if (end < text.size())
-        display += "…";
+      auto display = candidatePreview(s->vMenuEntries[i].first, previewColumns);
       if (!nativeLabels && s->vMenu != VMenu::Main)
         display = std::to_string(i % pageSize_ + 1) + display;
       list->append<VMenuWord>(this, std::move(display), i, s->vMenuGeneration,
@@ -2971,22 +3012,17 @@ class WeType : public InputMethodEngineV2 {
       s->initialPanelDeadline = 0;
     }
     Text aux;
-    // Live speech is drawn by voice_card.py. Leaving it in the candidate
-    // strip both fills the text field early and does not match WeChat.
     if (voice)
-      aux = Text();
+      aux = Text("🎙 语音输入 " + std::string(voiceLevel_ / 12, '|'));
     else if (s->vMenu != VMenu::None)
       aux = Text(s->vMenuTitle);
     else if (s->vCalculator)
       aux = Text("计算：输入表达式，空格选取结果");
     else if (s->preedit == "v" && pendingVPrefix(s))
       aux = Text("空格打开快捷工具，继续输入英文或计算式；Enter 输入 v");
-    // An empty aux here is the normal candidate strip. While a focus
-    // announcement is on screen, keep that text instead of erasing it.
-    if (!(aux.empty() && s->modeInfoHold))
-      ic->inputPanel().setAuxUp(aux);
+    ic->inputPanel().setAuxUp(aux);
     const std::string displayed =
-        voice ? std::string{}
+        voice ? voiceText_
         : !s->numericPreview.empty() ? s->numericPreview
         : englishPreedit ? s->englishWord
         : !s->displayPreedit.empty() ? s->displayPreedit
@@ -3012,7 +3048,13 @@ class WeType : public InputMethodEngineV2 {
     // to see the composition in the input panel.
     ic->inputPanel().setPreedit(inlinePreedit ? Text() : text);
     Text status;
-    if (!voice && voiceSession_ == s->id && voiceStatusUntil_)
+    if (voice)
+      status.append(voicePhase_ == "polishing"
+                        ? "正在整理… Enter 立即上屏 · Esc 取消"
+                    : voiceRecording_
+                        ? "正在聆听… 空格结束 · Esc 取消"
+                        : "正在识别… Enter 立即上屏 · Esc 取消");
+    else if (voiceSession_ == s->id && voiceStatusUntil_)
       status.append(voiceError_);
     else if (!englishPreedit && s->numericPreview.empty() &&
              !displayed.empty() && (failed_ || !ready_))
@@ -3621,6 +3663,7 @@ class WeType : public InputMethodEngineV2 {
     auto *candidates = s->candidates.get();
     auto *cloudFlags = s->cloudFlags.get();
     const bool wechat = wetype::WeChatEmoticons::isWeChat(ic->program());
+    const int previewColumns = candidatePreviewColumns();
     if ((!s->preedit.empty() || s->vMode) && candidates &&
         json_object_is_type(candidates, json_type_array))
       for (size_t i = 0;
@@ -3646,7 +3689,7 @@ class WeType : public InputMethodEngineV2 {
           const auto *emoticon = wechat ? wechatEmoticons_.find(text) : nullptr;
           if (emoticon && wechatFont_)
             display += utf8::UCS4ToUTF8(emoticon->codepoint) + " ";
-          display += text;
+          display += candidatePreview(text, previewColumns);
           list->append<Word>(this, std::move(display), i, s->revision);
         }
       }
@@ -3700,6 +3743,23 @@ public:
                 orig = applyAutoSpace(orig, beforeWindow(ic, s));
               rememberSpacing(ic, s, lastScalar(orig));
             });
+#if defined(WETYPE_HAVE_XKB_STATE_MASK)
+    xkbStateConnection_ = instance_->connect<Instance::XkbStateMaskChanged>(
+        [this](const std::string &display, const auto &, const auto &mask) {
+          auto *ic = instance_->lastFocusedInputContext();
+          if (!ic || !ic->hasFocus() || ic->display() != display ||
+              ic->capabilityFlags().test(CapabilityFlag::Password))
+            return;
+          const auto *entry = instance_->inputMethodEntry(ic);
+          if (!entry || entry->uniqueName() != "wetypex")
+            return;
+          auto *s = state(ic);
+          if (!s->active)
+            return;
+          s->capsLockFromDisplay = mask.has_value();
+          setCapsLock(ic, s, lockedCaps(mask));
+        });
+#endif
     // Fcitx global triggers run before the engine. Own explicitly configured
     // shortcuts and bare language modifiers so their ordered commits survive.
     languageModifierWatcher_ = instance_->watchEvent(
@@ -3756,22 +3816,6 @@ public:
             keyEvent(*entry, key);
             key.filterAndAccept();
           }
-        });
-    cursorInfoWatcher_ = instance_->watchEvent(
-        EventType::InputContextCursorRectChanged, EventWatcherPhase::Default,
-        [this](Event &event) {
-          auto *ic = static_cast<InputContextEvent &>(event).inputContext();
-          const auto *entry = instance_->inputMethodEntry(ic);
-          if (!entry || entry->uniqueName() != "wetypex")
-            return;
-          auto *s = state(ic);
-          if (!s->modeInfoAwaitCursor || !s->modeInfoHold || !s->active ||
-              !ic->hasFocus() || ic->cursorRect().isEmpty())
-            return;
-          // The caret position often arrives just after focus. Show once,
-          // at that position, instead of waiting out a fixed delay.
-          s->modeInfoAwaitCursor = false;
-          showModeInfo(instance_, ic, modeDescription(s));
         });
     surroundingWatcher_ = instance_->watchEvent(
         EventType::InputContextSurroundingTextUpdated, EventWatcherPhase::Default,
@@ -3874,15 +3918,15 @@ public:
   }
   std::string subModeIconImpl(const InputMethodEntry &, InputContext &ic) override {
     const auto *s = state(&ic);
-    // Only this input method's status icon. Idle stays Fcitx's own keyboard icon.
-    if (capsLock_)
-      return "fcitx5-wetypex-label-en";
-    if (s->english)
-      return "fcitx5-wetypex-label-a";
-    return "fcitx5-wetypex-label-zh";
+    return s->english ? (s->capsLock ? "fcitx5-wetypex-en-caps"
+                                    : "fcitx5-wetypex-en")
+                      : s->traditional ? "fcitx5-wetypex-traditional"
+                                       : "fcitx5-wetypex-zh";
   }
   std::string subModeLabelImpl(const InputMethodEntry &, InputContext &ic) override {
-    return inputTypeText(state(&ic));
+    const auto *s = state(&ic);
+    return s->english ? (s->capsLock ? "A" : "a")
+                      : s->traditional ? "繁" : "中";
   }
   const Configuration *
   getConfigForInputMethod(const InputMethodEntry &) const override {
@@ -3955,13 +3999,15 @@ public:
     }
   }
   ~WeType() override {
+#if defined(WETYPE_HAVE_XKB_STATE_MASK)
+    xkbStateConnection_.disconnect();
+#endif
     for (auto &[id, ref] : contexts_)
       if (auto *ic = ref.get())
         releaseForwardedKeys(ic, ic->propertyFor(&factory_));
     cancelVoice();
     languageModifierWatcher_.reset();
     surroundingWatcher_.reset();
-    cursorInfoWatcher_.reset();
     cursorTimer_.reset();
     timer_.reset();
     stop();
@@ -3975,6 +4021,13 @@ public:
       stopSync();
     auto *ic = e.inputContext();
     auto *current = state(ic);
+    current->capsLock = current->capsLockFromDisplay = false;
+#if defined(WETYPE_HAVE_XKB_STATE_MASK)
+    if (const auto mask = instance_->xkbStateMask(ic->display())) {
+      current->capsLockFromDisplay = true;
+      current->capsLock = lockedCaps(mask);
+    }
+#endif
     if (vModeSession_ == current->id && current->vMode && vModeFocusDeadline_ &&
         now(CLOCK_MONOTONIC) >= vModeFocusDeadline_)
       cancelVMode(ic, "toolbar focus grace expired before activation");
@@ -4001,28 +4054,10 @@ public:
     ic->statusArea().addAction(StatusGroup::InputMethod, &settingsAction_);
     if (ic->capabilityFlags().test(CapabilityFlag::Password))
       return;
-    panel(ic, current);
-    // Announce before the engine open and the Caps Lock query. Both can take
-    // long enough that the status otherwise appears after the click. The same
-    // box keeps this announcement: a later focus, including a desktop switch,
-    // only refreshes the tray icon.
-    const bool announce = !current->activationAnnounced;
-    if (announce) {
-      modeChanged(ic, current);
-      current->activationAnnounced = true;
-    } else
-      showInputType(ic, current);
     primeVoice();
+    panel(ic, current);
     send(ic, "open");
-    if (const auto locked = readCapsLock()) {
-      if (*locked != capsLock_) {
-        capsLock_ = *locked;
-        if (announce)
-          modeChanged(ic, current);
-        else
-          showInputType(ic, current);
-      }
-    }
+    modeChanged(ic, current, false);
   }
   void reset(const InputMethodEntry &, InputContextEvent &e) override {
     auto *ic = e.inputContext();
@@ -4117,10 +4152,6 @@ public:
       return;
     }
     s->active = false;
-    // Drop a finished announcement so mapping the window again, for example
-    // after a desktop switch, cannot show the same status a second time.
-    s->modeInfoHold = false;
-    s->modeInfoAwaitCursor = false;
     reset(entry, e);
     if (child_ > 0)
       send(e.inputContext(), "close");
@@ -4254,36 +4285,27 @@ public:
            key.checkKeyList(instance_->globalConfig().defaultNextCandidate());
   }
   std::string modeDescription(const State *s) const {
-    const bool upper = capsLock_;
-    const bool latin = s->english || upper;
-    return std::string(latin ? "英文" : "中文") +
-           (latin ? (upper ? " · 大写" : " · 小写") : "") +
-           (s->traditional ? " · 繁体" : " · 简体") +
+    return std::string(s->english ? (s->capsLock ? "英文 · 大写锁定" : "英文")
+                                  : (s->traditional ? "中文 · 繁体" : "中文 · 简体")) +
            (s->fullWidth ? " · 全角" : " · 半角") +
            (s->english || (!s->fullWidth && englishPunctuation(s))
                 ? " · 英文标点" : " · 中文标点");
   }
-  std::string inputTypeText(const State *s) const {
-    // Lowercase English is "a". Caps Lock is the uppercase "A".
-    if (capsLock_)
-      return "A";
-    if (s->english)
-      return "a";
-    return "中";
+#if defined(WETYPE_HAVE_XKB_STATE_MASK)
+  static bool lockedCaps(
+      const std::optional<std::tuple<uint32_t, uint32_t, uint32_t>> &mask) {
+    return mask && (std::get<2>(*mask) & uint32_t(KeyState::CapsLock));
   }
-  static std::optional<bool> readCapsLock() { return wetypeQueryCapsLock(); }
-  void showInputType(InputContext *ic, State *) {
-    ic->updateUserInterface(UserInterfaceComponent::StatusArea);
+#endif
+  static void setCapsLock(InputContext *ic, State *s, bool locked) {
+    if (std::exchange(s->capsLock, locked) != locked && s->english)
+      ic->updateUserInterface(UserInterfaceComponent::StatusArea);
   }
   void modeChanged(InputContext *ic, State *s, bool notify = true) {
     ic->updateUserInterface(UserInterfaceComponent::StatusArea);
     if (notify && s->active && ic->hasFocus() &&
-        !ic->capabilityFlags().test(CapabilityFlag::Password)) {
-      s->modeInfoHold = true;
-      // Show now, then once more when the caret position arrives.
-      s->modeInfoAwaitCursor = true;
+        !ic->capabilityFlags().test(CapabilityFlag::Password))
       showModeInfo(instance_, ic, modeDescription(s));
-    }
   }
   void switchLanguage(InputContext *ic, State *s) {
     flushNumericPreview(ic, s);
@@ -4393,33 +4415,11 @@ public:
     }
     if (!s->active || ic->capabilityFlags().test(CapabilityFlag::Password))
       return;
-    // Typing replaces the focus announcement. Caps Lock sets it again below.
-    s->modeInfoHold = false;
-    if (sym == FcitxKey_Caps_Lock) {
-      // key() is normalized and drops the Caps Lock bit, so it always looks
-      // unlocked and every press was treated as turning the lock on. rawKey()
-      // still has the lock from before this press. The release event keeps
-      // that old bit too; the server has applied the toggle by then.
-      if (!e.rawKey().states().test(KeyState::Repeat)) {
-        const auto time = now(CLOCK_MONOTONIC);
-        if (!e.isRelease()) {
-          if (!capsToggleAt_ || time > capsToggleAt_ + 250000) {
-            capsLock_ = !e.rawKey().states().test(KeyState::CapsLock);
-            capsToggleAt_ = time;
-            showInputType(ic, s);
-          }
-        } else {
-          if (const auto locked = readCapsLock())
-            capsLock_ = *locked;
-          else
-            capsLock_ = !e.rawKey().states().test(KeyState::CapsLock);
-          capsToggleAt_ = time;
-          modeChanged(ic, s);
-        }
-      }
-      return;
-    }
-    capsLock_ = e.rawKey().states().test(KeyState::CapsLock);
+    // The lock key itself may carry the modifier state before the toggle.
+    // Older frontends can report the updated state with the next real key.
+    if (!s->capsLockFromDisplay && !replayingKeys_ && !e.isRelease() &&
+        e.origKey().code() && e.origKey().sym() != FcitxKey_Caps_Lock)
+      setCapsLock(ic, s, e.origKey().states().test(KeyState::CapsLock));
     ScopedRestore<const KeyEvent *> restoreKey(currentKeyEvent_);
     currentKeyEvent_ = &e;
     PassedKeyTracker track{this, ic, s, e};
@@ -5192,6 +5192,21 @@ public:
     }
     if (commandModifiers)
       return;
+    if (composing && s->editableBegin && !s->vMode &&
+        *config_.input->mode != wetype_config::InputMode::Wubi &&
+        (sym == FcitxKey_BackSpace || sym == FcitxKey_Delete)) {
+      // The engine may restore a selected segment to pinyin. Wait for that
+      // state before editing again or interpreting a candidate number.
+      const bool backward = sym == FcitxKey_BackSpace;
+      if ((backward || s->cursor < s->preedit.size()) &&
+          send(ic, backward ? "backspace" : "delete")) {
+        s->selectionPending = true;
+        ic->inputPanel().setCandidateList(nullptr);
+        panel(ic, s);
+      }
+      e.filterAndAccept();
+      return;
+    }
     if (composing && sym == FcitxKey_BackSpace) {
       s->cursor = std::min(s->cursor, s->preedit.size());
       if (s->cursor) {

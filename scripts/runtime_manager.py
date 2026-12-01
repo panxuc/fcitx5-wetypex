@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import platform
 import re
 import shutil
@@ -15,12 +16,11 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.parse
-import urllib.request
 import uuid
 import zipfile
+from xml.parsers.expat import ExpatError
 
-from runtime_catalog import DOWNLOAD_HOSTS, validate_url, download_archive
+from runtime_catalog import download_runtime_archive
 
 FONT_ASSET = 'fonts/fcitx5-wetypex-wechat.ttf'
 ASSETS = ('fcitx5-wetypex/ui', 'fcitx5-wetypex/voice/vad',
@@ -41,6 +41,30 @@ def digest(path, algorithm='sha256'):
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             value.update(block)
     return value.hexdigest()
+
+
+def archive_declared_version(path):
+    """Read bounded bundle metadata for diagnostics, never for acceptance."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            info = archive.getinfo('WeType.app/Contents/Info.plist')
+            if info.file_size > 256 * 1024:
+                return None
+            with archive.open(info) as stream:
+                data = plistlib.loads(stream.read(256 * 1024 + 1))
+    except (KeyError, OSError, ValueError, RuntimeError, zipfile.BadZipFile,
+            plistlib.InvalidFileException, ExpatError):
+        return None
+    if not isinstance(data, dict) or data.get('CFBundleIdentifier') != 'com.tencent.inputmethod.wetype':
+        return None
+    short = data.get('CFBundleShortVersionString')
+    build = data.get('CFBundleVersion')
+    if isinstance(short, str) and re.fullmatch(r'[0-9]{1,9}(?:\.[0-9]{1,9}){3}', short):
+        return short
+    if (isinstance(short, str) and re.fullmatch(r'[0-9]{1,9}(?:\.[0-9]{1,9}){2}', short)
+            and isinstance(build, str) and re.fullmatch(r'[0-9]{1,9}', build)):
+        return short + '.' + build
+    return None
 
 
 def read_json(path):
@@ -609,16 +633,10 @@ class RuntimeManager:
             return path
         if not download:
             raise ValueError('a required original archive is not cached: ' + package['version'])
-        validate_url(package['url'], DOWNLOAD_HOSTS)
-        class Redirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, request, fp, code, message, headers, newurl):
-                validate_url(newurl, DOWNLOAD_HOSTS, allow_cdn=True)
-                self.parent.archive_last_host = urllib.parse.urlsplit(newurl).hostname
-                return super().redirect_request(request, fp, code, message, headers, newurl)
         fd, temporary = tempfile.mkstemp(prefix='.download-', dir=self.cache)
         try:
             with os.fdopen(fd, 'wb') as output:
-                download_archive(urllib.request.build_opener(Redirect()), package['url'], output)
+                download_runtime_archive(package['url'], output)
                 output.flush()
                 os.fsync(output.fileno())
             if digest(temporary) != package['sha256']:
@@ -636,8 +654,20 @@ class RuntimeManager:
 
     def _cache_archive_locked(self, path):
         value = digest(path)
-        if value not in {row['sha256'] for row in self.catalog['archives'].values()}:
-            raise ValueError('archive has no supported SHA-256 compatibility profile')
+        archives = self.catalog['archives'].values()
+        if not any(row['sha256'] == value for row in archives):
+            declared = archive_declared_version(path)
+            supported = ', '.join(self.catalog['profiles'])
+            if declared and any(row['version'] == declared for row in archives):
+                raise ValueError(f'WeType ZIP declares {declared}, but its SHA-256 does not match the '
+                                 'pinned archive for that version. Check the file against the URL and SHA-256 '
+                                 'in runtime-profiles.json.')
+            if declared:
+                raise ValueError(f'WeType ZIP declares {declared}, which has no verified compatibility '
+                                 f'profile in this adapter. Supported versions: {supported}. '
+                                 'Use an adapter that supports this version or import a pinned archive.')
+            raise ValueError('File does not match a pinned WeType macOS ZIP and its version could not be '
+                             f'read. Supported versions: {supported}. Check the official archive type and SHA-256.')
         self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
         output = self.cache / (value + '.zip')
         if not output.is_file() or digest(output) != value:

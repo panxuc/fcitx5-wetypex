@@ -86,7 +86,7 @@ static void run() {
         "_voice_engine_set_callbacks", "_voice_engine_start_session",
         "_voice_engine_feed_pcm_data", "_voice_engine_stop_recording",
         "_voice_engine_stop_immediately", "_voice_engine_reset",
-        "_voice_engine_init_vad"})
+        "_voice_engine_init_vad", "_voice_engine_set_phase_a_timeout"})
     if (!syms.count(name)) {
       fputs("Original native voice interface is unavailable.\n", stderr);
       _exit(78);
@@ -127,10 +127,21 @@ static void run() {
           engine, 1500);
       const bool polish = wire::number(request.get(), "polish", 1);
       const auto uin = std::to_string(business_init_uin.load());
-      ((void (*)(void *, bool, const char *, bool, bool, bool))syms.at(
-          "_voice_engine_start_session"))(
-          engine, wire::number(request.get(), "traditional", 0), uin.c_str(),
-          polish, polish, polish);
+      const bool traditional = wire::number(request.get(), "traditional", 0);
+      const auto startSession = syms.at("_voice_engine_start_session");
+      if (upstream_app_version == "3.0.2(689)") {
+        // Build 689 adds needRecap for the desktop's Smart Summary session
+        // policy. Ordinary transcription without Smart Summary passes false.
+        using StartSession = void (*)(void *, bool, const char *, bool, bool,
+                                      bool, bool);
+        reinterpret_cast<StartSession>(startSession)(
+            engine, traditional, uin.c_str(), polish, polish, polish, false);
+      } else {
+        using StartSession = void (*)(void *, bool, const char *, bool, bool,
+                                      bool);
+        reinterpret_cast<StartSession>(startSession)(
+            engine, traditional, uin.c_str(), polish, polish, polish);
+      }
       auto started = event("started");
       emit(std::move(started));
     } else if (wire::str(request.get(), "token") != token) {

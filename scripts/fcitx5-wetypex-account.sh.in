@@ -83,6 +83,36 @@ PY
       echo "clipboard image must be 1..8388608 bytes" >&2; exit 64
     }
     ;;
+  send-image-cos)
+    operation_name=WETYPE_SEND_CLIPBOARD_IMAGE_COS
+    operation_value=/work/business/clipboard-upload.json
+    group_id="${2:-}"
+    cos_json_source="${3:-}"
+    case "$group_id" in *[!0-9]*|'') echo "send-image-cos requires GROUP_ID and JSON_FILE" >&2; exit 64 ;; esac
+    test -f "$cos_json_source" || { echo "send-image-cos requires a readable JSON file" >&2; exit 64; }
+    cos_json_size="$(wc -c < "$cos_json_source")"
+    test "$cos_json_size" -gt 0 -a "$cos_json_size" -le 16384 || {
+      echo "clipboard COS descriptor must be 1..16384 bytes" >&2; exit 64
+    }
+    ;;
+  apply-cos-token)
+    operation_name=WETYPE_APPLY_COS_TOKEN
+    if [ -n "${2:-}" ]; then
+      operation_value="$2"
+    else
+      operation_value='{"log_fully_custom_path": "mac_clipboard.png"}'
+    fi
+    python3 - "$operation_value" <<'PY'
+import json, sys
+value = sys.argv[1]
+try:
+    valid = len(value.encode("utf-8")) <= 1024 and isinstance(json.loads(value), dict)
+except (ValueError, RecursionError):
+    valid = False
+if not valid:
+    raise SystemExit("apply-cos-token requires a JSON object up to 1024 bytes")
+PY
+    ;;
   voice-file)
     operation_name=WETYPE_VOICE_FILE
     operation_value=/work/business/voice-input.opus
@@ -131,7 +161,7 @@ PY
     case "$operation_value" in *[!0-9]*|'') echo "unbind requires a device UIN" >&2; exit 64 ;; esac
     ;;
   *)
-    echo "usage: fcitx5-wetypex-account network-info | sync-now | pairing-code | pairing-status CODE | confirm-bind BIND_ID | pending-file-invite | group-info [CURRENT_CLIPBOARD_VERSION] | set-functions GROUP_ID MASK | send-clipboard GROUP_ID TEXT | send-image GROUP_ID PNG_FILE | voice-file OPUS_FILE | p2p-code [TRANSFER_INFO_JSON] | p2p-peer CODE | p2p-init UIN [TRANSFER_INFO_JSON] | unbind UIN" >&2
+    echo "usage: fcitx5-wetypex-account network-info | sync-now | pairing-code | pairing-status CODE | confirm-bind BIND_ID | pending-file-invite | group-info [CURRENT_CLIPBOARD_VERSION] | set-functions GROUP_ID MASK | send-clipboard GROUP_ID TEXT | send-image GROUP_ID PNG_FILE | send-image-cos GROUP_ID JSON_FILE | apply-cos-token [PARAM_JSON] | voice-file OPUS_FILE | p2p-code [TRANSFER_INFO_JSON] | p2p-peer CODE | p2p-init UIN [TRANSFER_INFO_JSON] | unbind UIN" >&2
     exit 64
     ;;
 esac
@@ -154,6 +184,11 @@ if [ "$command_name" = send-image ]; then
   cp "$image_source" "$state/business/clipboard-upload.bin"
   chmod 600 "$state/business/clipboard-upload.bin"
   trap 'rm -f "$state/business/clipboard-upload.bin"' EXIT
+fi
+if [ "$command_name" = send-image-cos ]; then
+  cp "$cos_json_source" "$state/business/clipboard-upload.json"
+  chmod 600 "$state/business/clipboard-upload.json"
+  trap 'rm -f "$state/business/clipboard-upload.json"' EXIT
 fi
 if [ "$command_name" = voice-file ]; then
   cp "$voice_source" "$state/business/voice-input.opus"
@@ -263,10 +298,19 @@ elif command == "group-info":
               "clipboard_from_uin": data.get("clipboard_from_uin", 0),
               "hotword_version": data.get("hotword_version", 0),
               "error": transport_error, "service_error": service_error}
-elif command in ("send-clipboard", "send-image"):
+elif command in ("send-clipboard", "send-image", "send-image-cos"):
     service_error = data.get("response_error_code", -1)
     result = {"ok": transport_error == 0 and service_error == 0,
               "version": data.get("clipboard_version", 0),
+              "error": transport_error, "service_error": service_error}
+elif command == "apply-cos-token":
+    service_error = data.get("response_error_code", -1)
+    upload_url = data.get("cos_upload_url", "")
+    download_url = data.get("cos_download_url", "")
+    result = {"ok": transport_error == 0 and service_error == 0 and bool(upload_url) and bool(download_url),
+              "upload_url": upload_url,
+              "download_url": download_url,
+              "file_size_limit_in_kb": data.get("cos_file_size_limit_in_kb", 0),
               "error": transport_error, "service_error": service_error}
 elif command == "voice-file":
     text = data.get("voice_text", "")

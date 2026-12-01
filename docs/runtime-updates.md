@@ -45,6 +45,8 @@ fcitx5-wetypex-setup --download --accept-upstream-license
 
 ## 离线准备
 
+内置下载在官方 CDN 支持稳定的 HTTP Range 时使用四个并发连接。顺序下载会保留已接收的位置并重试。网络很慢时，可以先用支持断点续传的下载器获取兼容清单指定的 ZIP，再按下面的方法导入。归档仍会完整校验 SHA-256。
+
 在可联网的机器上从官方下载服务获取所需 ZIP，复制到目标机器后逐个导入缓存，再准备默认档案：
 
 ```bash
@@ -56,6 +58,8 @@ fcitx5-wetypex-setup --update
 `--cache-archive` 只接受散列出现在兼容清单中的官方 ZIP。默认档案组合了两个官方版本的组件，所以需要导入两个文件；所需 ZIP 的下载地址和 SHA-256 列在已安装的 `runtime-profiles.json` 的 `archives` 中（源码仓库中为 `data/runtime-profiles.json`）。缓存不完整时，`--update` 会报告缺少哪个版本的 ZIP。
 
 也可以直接用 `--archive` 指定单个 ZIP。未同时指定 `--update` 或 `--version` 时，WeTypeX 按 ZIP 的散列选择对应档案；例如只提供 `WeType_2.2.3_657.zip` 会安装 2.2.3.657 档案。
+
+导入失败时，错误会区分归档声明的版本缺少兼容档案、已知版本的 SHA-256 不符以及无法识别归档版本。ZIP 内的版本仅用于诊断，导入仍以兼容清单固定的 SHA-256 为准。
 
 ## 手动更新
 

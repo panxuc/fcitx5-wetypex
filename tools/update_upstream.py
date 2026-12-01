@@ -24,7 +24,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT / 'tools'))
-from runtime_catalog import discover, validate_url, DOWNLOAD_HOSTS, download_archive
+from runtime_catalog import discover, validate_url, DOWNLOAD_HOSTS, download_runtime_archive
 from prepare_macos_runtime import select_slice
 
 CATALOG = 'data/runtime-profiles.json'
@@ -95,15 +95,9 @@ def inspect_archive(path, metadata):
 
 
 def download(metadata, directory):
-    class OfficialRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, request, fp, code, message, headers, url):
-            validate_url(url, DOWNLOAD_HOSTS, allow_cdn=True)
-            self.parent.archive_last_host = urllib.parse.urlsplit(url).hostname
-            return super().redirect_request(request, fp, code, message, headers, url)
-    validate_url(metadata['archive_url'], DOWNLOAD_HOSTS)
     target = Path(directory) / 'official.zip'
     with target.open('wb') as output:
-        download_archive(urllib.request.build_opener(OfficialRedirect()), metadata['archive_url'], output)
+        download_runtime_archive(metadata['archive_url'], output)
     return target
 
 

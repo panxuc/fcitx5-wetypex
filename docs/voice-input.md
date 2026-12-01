@@ -1,6 +1,6 @@
 # 流式语音输入
 
-WeTypeX 边录音边识别。PipeWire 或 PulseAudio 采集 16 kHz、单声道、16 位 PCM。输入法自己的按住说话仍走本文后面的流程；Ctrl+F11 是另一条路，不经过输入框，说明在[快捷键语音](voice-shortcut.md)。
+WeTypeX 边录音边识别。PipeWire 或 PulseAudio 采集 16 kHz、单声道、16 位 PCM，Fcitx5 在当前输入框中显示预编辑并提交最终文字。在线、离线识别共用快捷键、麦克风、标点、取消和上屏流程。
 
 ## 选择识别方式
 
@@ -59,7 +59,7 @@ fcitx5-wetypex-voice model install --model xasr --accept-upstream-license
 
 输入其他字符会取消语音，并按正常输入或应用快捷键处理该字符。离开输入框、切换输入法、重置上下文或重新加载配置时语音取消，迟到的结果不会写入另一个输入框。
 
-说话过程中，屏幕底部居中显示一条深色圆角悬浮条，识别文字在条里流式更新，不写入输入框，也不再用 Fcitx 候选条显示。结束后把最终文本复制到剪贴板并粘贴（X11 使用 Shift+Insert），因此没有聚焦的输入框时也能用。悬浮条是和 just-talk 一样的 X11 override-redirect 窗口（`wetypex-voice-overlay`），由 `voice_card.py` 在语音服务启动时拉起，位置是当前屏幕底部居中，不跟着 Moonlight 窗口走。启动语音前若有未完成的拼音，会先按原始拼写提交。
+中间结果显示为预编辑，最终文本只提交一次。显示位置遵循外观中的“拼音显示位置”，输入框不支持内嵌预编辑时使用 Fcitx 候选面板。启动语音前若有未完成的拼音，会先按原始拼写提交。
 
 在“语音输入”或“快捷键”页面点击按键区域，再按想使用的快捷键即可修改，也支持单独的右 Alt。两个页面会同步显示；“清空”解除绑定，“默认”恢复上表中的原版快捷键。录入时按 Esc 取消。
 
@@ -157,6 +157,8 @@ fcitx5-wetypex-voice transcribe /path/to/recording.wav
 
 加上 `--realtime --verbose` 可按音频实际时长送入并查看中间状态。`fcitx5-wetypex-account voice-file recording.opus` 使用同一引擎。
 
+文件解码优先使用 FFmpeg。系统没有 FFmpeg 时，可使用 `gst-launch-1.0` 和对应格式的 GStreamer 解码插件。RHEL 系发行版可安装 `gstreamer1`、`gstreamer1-plugins-base` 和 `gstreamer1-plugins-good`，再按文件格式补充所需解码插件。
+
 文件转写遵循当前选择的识别方式；加上 `--traditional` 输出繁体。离线单次输入上限为十分钟，达到时自动结束并保留已识别结果，可再启动下一段。腾讯模型的 `WETYPE_LOCAL_VOICE_CPU=scalar` 可用于排查旧 x86 CPU 的兼容性，通常保持自动选择即可。
 
 文件超过上限时结果包含 `truncated: true`、`limit_reached: true` 与 `reason: duration_limit`，同时向标准错误输出提示；需要完整转写时请先分段。
@@ -165,7 +167,7 @@ fcitx5-wetypex-voice transcribe /path/to/recording.wav
 
 | 文件 | 内容 |
 | --- | --- |
-| `capture.log` | 录音进程错误 |
+| `capture.log` | 录音或文件解码进程错误 |
 | `backend.log` | 原版语音宿主错误 |
 | `local-backend.log` | 本地解码器错误 |
 | `daemon.log` | 控制服务日志 |
