@@ -2,6 +2,8 @@
 """Synchronize the Fcitx clipboard through the original WeType service."""
 import fcntl
 import base64
+import ctypes
+import ctypes.util
 import hashlib
 import json
 import os
@@ -13,6 +15,9 @@ import subprocess
 import sys
 import time
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 
 data_home = pathlib.Path(os.environ.get("XDG_DATA_HOME", pathlib.Path.home() / ".local/share"))
 state_dir = pathlib.Path(os.environ.get("WETYPE_STATE_DIR", data_home / "fcitx5-wetypex/state"))
@@ -68,6 +73,231 @@ once = "--once" in sys.argv
 clipboard_owner = None
 wl_copy = shutil.which("wl-copy") if os.environ.get("WAYLAND_DISPLAY") else None
 wl_paste = shutil.which("wl-paste") if os.environ.get("WAYLAND_DISPLAY") else None
+
+_COS_MAX_ENCRYPTED_BYTES = 10485760
+_COS_MAX_JSON_BYTES = 16384
+_libcrypto_cache = None
+
+
+def _load_libcrypto():
+    global _libcrypto_cache
+    if _libcrypto_cache is not None:
+        return _libcrypto_cache
+    candidates = ["libcrypto.so.3", "libcrypto.so.1.1"]
+    found = ctypes.util.find_library("crypto")
+    if found and found not in candidates:
+        candidates.append(found)
+    lib = None
+    for name in candidates:
+        try:
+            lib = ctypes.CDLL(name)
+            break
+        except OSError:
+            continue
+    if lib is None:
+        raise RuntimeError("OpenSSL libcrypto is unavailable")
+    lib.EVP_CIPHER_CTX_new.argtypes = []
+    lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+    lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+    lib.EVP_CIPHER_CTX_free.restype = None
+    lib.EVP_aes_128_ctr.argtypes = []
+    lib.EVP_aes_128_ctr.restype = ctypes.c_void_p
+    lib.EVP_CipherInit_ex.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+    ]
+    lib.EVP_CipherInit_ex.restype = ctypes.c_int
+    lib.EVP_CipherUpdate.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+        ctypes.c_void_p, ctypes.c_int,
+    ]
+    lib.EVP_CipherUpdate.restype = ctypes.c_int
+    lib.EVP_CipherFinal_ex.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.EVP_CipherFinal_ex.restype = ctypes.c_int
+    _libcrypto_cache = lib
+    return lib
+
+
+def aes_128_ctr(key, data, encrypt=True):
+    """Encrypt or decrypt bytes with AES-128-CTR using key as both key and IV."""
+    if len(key) != 16:
+        raise ValueError("AES-128-CTR key must be 16 bytes")
+    if not data:
+        return b""
+    lib = _load_libcrypto()
+    ctx = lib.EVP_CIPHER_CTX_new()
+    if not ctx:
+        raise RuntimeError("EVP_CIPHER_CTX_new failed")
+    try:
+        key_buf = (ctypes.c_ubyte * 16).from_buffer_copy(key)
+        in_buf = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+        out_buf = (ctypes.c_ubyte * (len(data) + 16))()
+        out_len = ctypes.c_int(0)
+        final_len = ctypes.c_int(0)
+        if lib.EVP_CipherInit_ex(
+                ctx, lib.EVP_aes_128_ctr(), None, key_buf, key_buf,
+                1 if encrypt else 0) != 1:
+            raise RuntimeError("EVP_CipherInit_ex failed")
+        if lib.EVP_CipherUpdate(
+                ctx, out_buf, ctypes.byref(out_len), in_buf, len(data)) != 1:
+            raise RuntimeError("EVP_CipherUpdate failed")
+        if lib.EVP_CipherFinal_ex(
+                ctx,
+                ctypes.cast(ctypes.addressof(out_buf) + out_len.value,
+                            ctypes.c_void_p),
+                ctypes.byref(final_len)) != 1:
+            raise RuntimeError("EVP_CipherFinal_ex failed")
+        return bytes(out_buf[:out_len.value + final_len.value])
+    finally:
+        lib.EVP_CIPHER_CTX_free(ctx)
+
+
+def _is_allowed_cos_url(url):
+    if not isinstance(url, str) or not url or len(url) > 4096:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or parsed.username or parsed.password:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return host == "myqcloud.com" or host.endswith(".myqcloud.com")
+
+
+class _SafeCosRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_allowed_cos_url(newurl):
+            raise urllib.error.URLError("disallowed COS redirect target")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _cos_download(url, max_bytes=_COS_MAX_ENCRYPTED_BYTES):
+    if not _is_allowed_cos_url(url):
+        raise ValueError("disallowed COS download URL")
+    opener = urllib.request.build_opener(_SafeCosRedirectHandler)
+    request = urllib.request.Request(url, method="GET")
+    with opener.open(request, timeout=15) as response:
+        if not 200 <= response.status < 300:
+            raise urllib.error.HTTPError(
+                url, response.status, "unexpected status", response.headers, None)
+        content_length = response.headers.get("Content-Length")
+        if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+            raise ValueError("COS payload exceeds limit")
+        chunks = []
+        total = 0
+        while True:
+            chunk = response.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("COS payload exceeds limit")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+
+def _cos_upload(url, ciphertext):
+    if not _is_allowed_cos_url(url):
+        raise ValueError("disallowed COS upload URL")
+    opener = urllib.request.build_opener(_SafeCosRedirectHandler)
+    request = urllib.request.Request(url, data=ciphertext, method="PUT")
+    with opener.open(request, timeout=20) as response:
+        if not 200 <= response.status < 300:
+            raise urllib.error.HTTPError(
+                url, response.status, "unexpected status", response.headers, None)
+
+
+def _send_image_cos(group_id, png_bytes):
+    """Upload AES-128-CTR encrypted PNG to COS and notify the group as type 6."""
+    try:
+        md5_hex = hashlib.md5(png_bytes).hexdigest()
+        key = os.urandom(16)
+        ciphertext = aes_128_ctr(key, png_bytes, encrypt=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    param = json.dumps({"log_fully_custom_path": f"mac_{int(time.time() * 1000)}.png"})
+    token = call("apply-cos-token", param)
+    if not token.get("ok"):
+        return None
+    upload_url = token.get("upload_url", "")
+    download_url = token.get("download_url", "")
+    if not _is_allowed_cos_url(upload_url) or not _is_allowed_cos_url(download_url):
+        return None
+    limit_kb = int(token.get("file_size_limit_in_kb") or 0)
+    if limit_kb > 0 and len(ciphertext) > limit_kb * 1024:
+        return None
+    try:
+        _cos_upload(upload_url, ciphertext)
+    except (OSError, urllib.error.URLError, ValueError):
+        return None
+    descriptor = {
+        "version": 1,
+        "path": download_url,
+        "md5": md5_hex,
+        "key": base64.b64encode(key).decode("ascii"),
+    }
+    json_path = state_dir / "clipboard-cos-outbox.json"
+    try:
+        atomic_json(json_path, descriptor)
+        sent = call("send-image-cos", str(group_id), str(json_path))
+    finally:
+        try:
+            json_path.unlink()
+        except FileNotFoundError:
+            pass
+    return sent if sent.get("ok") else None
+
+
+def _decode_remote_image(remote_type, remote_binary):
+    """Decode inline or COS-encrypted remote image bytes.
+
+    Returns (bytes_or_empty, permanent_skip_on_empty).
+    """
+    try:
+        raw = base64.b64decode(remote_binary, validate=True)
+    except (ValueError, base64.binascii.Error):
+        return b"", True
+    if remote_type == 6 and raw.lstrip().startswith(b"{"):
+        if len(raw) > _COS_MAX_JSON_BYTES:
+            return b"", True
+        try:
+            meta = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return b"", True
+        if not isinstance(meta, dict):
+            return b"", True
+        path = meta.get("path", "")
+        key_b64 = meta.get("key", "")
+        expected_md5 = str(meta.get("md5", "")).strip().lower()
+        if not _is_allowed_cos_url(path) or not isinstance(key_b64, str):
+            return b"", True
+        try:
+            key = base64.b64decode(key_b64, validate=True)
+        except (ValueError, base64.binascii.Error):
+            return b"", True
+        if len(key) != 16:
+            return b"", True
+        try:
+            ciphertext = _cos_download(path)
+        except urllib.error.HTTPError as error:
+            return b"", error.code in (400, 403, 404, 410)
+        except (OSError, urllib.error.URLError):
+            return b"", False
+        except ValueError:
+            return b"", True
+        try:
+            raw = aes_128_ctr(key, ciphertext, encrypt=False)
+        except (OSError, RuntimeError, ValueError):
+            return b"", False
+        if expected_md5 and hashlib.md5(raw).hexdigest() != expected_md5:
+            return b"", True
+    if not (0 < len(raw) <= 8388608):
+        return b"", True
+    return raw, True
+
 
 def clipboard_command(arguments, environment, input=None):
     try:
@@ -400,12 +630,14 @@ while True:
                     last_local_digest = local_digest
                     sent = {}
                 elif local_kind == "image":
-                    image_path = state_dir / "clipboard-outbox.png"
-                    temporary = image_path.with_suffix(".png.tmp")
-                    temporary.write_bytes(local[1])
-                    temporary.chmod(0o600)
-                    temporary.replace(image_path)
-                    sent = call("send-image", str(group_id), str(image_path))
+                    sent = _send_image_cos(group_id, local[1])
+                    if not sent:
+                        image_path = state_dir / "clipboard-outbox.png"
+                        temporary = image_path.with_suffix(".png.tmp")
+                        temporary.write_bytes(local[1])
+                        temporary.chmod(0o600)
+                        temporary.replace(image_path)
+                        sent = call("send-image", str(group_id), str(image_path))
                 else:
                     sent = call("send-clipboard", str(group_id),
                                 local[1].decode("utf-8"))
@@ -425,11 +657,9 @@ while True:
                 last_remote_version = version
             elif (version > last_remote_version and
                   remote_type in (5, 6, 100) and remote_binary):
-                try:
-                    image = base64.b64decode(remote_binary, validate=True)
-                except (ValueError, base64.binascii.Error):
-                    image = b""
-                if 0 < len(image) <= 8388608:
+                image, permanent_skip = _decode_remote_image(
+                    remote_type, remote_binary)
+                if image:
                     normalized = clipboard_command(
                         [clipboard_helper, "--normalize-image"], input=image,
                         environment=helper_environment)
@@ -441,8 +671,7 @@ while True:
                         last_remote_version = version
                     else:
                         image = normalized.stdout
-                else:
-                    image = b""
+                elif permanent_skip:
                     last_remote_version = version
                 if image and set_remote_clipboard("image", image,
                                                   helper_environment, local):
