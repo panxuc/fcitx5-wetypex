@@ -102,9 +102,16 @@ PY
     else
       operation_value='{"log_fully_custom_path": "mac_clipboard.png"}'
     fi
-    test "${#operation_value}" -le 1024 || {
-      echo "apply-cos-token param must be 1..1024 bytes" >&2; exit 64
-    }
+    python3 - "$operation_value" <<'PY'
+import json, sys
+value = sys.argv[1]
+try:
+    valid = len(value.encode("utf-8")) <= 1024 and isinstance(json.loads(value), dict)
+except (ValueError, RecursionError):
+    valid = False
+if not valid:
+    raise SystemExit("apply-cos-token requires a JSON object up to 1024 bytes")
+PY
     ;;
   voice-file)
     operation_name=WETYPE_VOICE_FILE
@@ -301,13 +308,8 @@ elif command == "apply-cos-token":
     upload_url = data.get("cos_upload_url", "")
     download_url = data.get("cos_download_url", "")
     result = {"ok": transport_error == 0 and service_error == 0 and bool(upload_url) and bool(download_url),
-              "bucket_name": data.get("cos_bucket_name", ""),
-              "key": data.get("cos_key", ""),
-              "region": data.get("cos_region", ""),
               "upload_url": upload_url,
               "download_url": download_url,
-              "cos_obj_url": data.get("cos_obj_url", ""),
-              "head_url": data.get("cos_head_url", ""),
               "file_size_limit_in_kb": data.get("cos_file_size_limit_in_kb", 0),
               "error": transport_error, "service_error": service_error}
 elif command == "voice-file":

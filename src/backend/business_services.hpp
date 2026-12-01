@@ -588,8 +588,13 @@ static void business_service() {
       std::vector<unsigned char> clipboard;
       if (const char *cosJsonPath = getenv("WETYPE_SEND_CLIPBOARD_IMAGE_COS")) {
         std::ifstream jsonFile(cosJsonPath, std::ios::binary);
-        std::string bytes((std::istreambuf_iterator<char>(jsonFile)), {});
-        if (bytes.empty() || bytes.size() > 16384)
+        std::string bytes(16385, '\0');
+        jsonFile.read(bytes.data(), bytes.size());
+        bytes.resize(jsonFile.gcount());
+        if (bytes.empty() || bytes.size() > 16384 || jsonFile.bad())
+          _exit(93);
+        auto descriptor = wire::parse(bytes);
+        if (!descriptor || !json_object_is_type(descriptor.get(), json_type_object))
           _exit(93);
         protobuf_uint(clipboard, 2, 6); // TypeImage (COS JSON)
         protobuf_string(clipboard, 6, bytes);
@@ -618,6 +623,8 @@ static void business_service() {
                     uint64_t(now.tv_sec) * 1000 + now.tv_nsec / 1000000);
     } else if (operation_subcommand == 60) {
       std::string param = getenv("WETYPE_APPLY_COS_TOKEN");
+      if (param.size() > 1024)
+        _exit(93);
       protobuf_uint(request, 1, 6); // biz = 6 (clipboard)
       if (!param.empty())
         protobuf_string(request, 2, param);
@@ -943,23 +950,15 @@ static void business_service() {
   if (operation_subcommand == 36)
     response_clipboard_version =
         protobuf_uint_field(business_task_response, 2, 0);
-  std::string response_cos_bucket_name, response_cos_key, response_cos_region,
-      response_cos_download_url, response_cos_upload_url, response_cos_obj_url,
-      response_cos_head_url;
+  std::string response_cos_download_url, response_cos_upload_url;
   uint64_t response_cos_file_size_limit_in_kb = 0;
   if (operation_subcommand == 60) {
-    response_cos_bucket_name =
-        protobuf_string_field(business_task_response, 1);
-    response_cos_key = protobuf_string_field(business_task_response, 2);
-    response_cos_region = protobuf_string_field(business_task_response, 3);
     response_cos_download_url =
         protobuf_string_field(business_task_response, 4);
     response_cos_upload_url =
         protobuf_string_field(business_task_response, 5);
     response_cos_file_size_limit_in_kb =
         protobuf_uint_field(business_task_response, 6, 0);
-    response_cos_obj_url = protobuf_string_field(business_task_response, 7);
-    response_cos_head_url = protobuf_string_field(business_task_response, 8);
     response_error_code =
         (!response_cos_upload_url.empty() && !response_cos_download_url.empty())
             ? 0
@@ -1088,15 +1087,12 @@ static void business_service() {
             int64_t(response_transfer_expiration));
   wire::put(report.get(), "dispatch_buf", response_dispatch_buf);
   wire::put(report.get(), "peer_dispatch_buf", response_peer_dispatch_buf);
-  wire::put(report.get(), "cos_bucket_name", response_cos_bucket_name);
-  wire::put(report.get(), "cos_key", response_cos_key);
-  wire::put(report.get(), "cos_region", response_cos_region);
-  wire::put(report.get(), "cos_download_url", response_cos_download_url);
-  wire::put(report.get(), "cos_upload_url", response_cos_upload_url);
-  wire::put(report.get(), "cos_file_size_limit_in_kb",
-            int64_t(response_cos_file_size_limit_in_kb));
-  wire::put(report.get(), "cos_obj_url", response_cos_obj_url);
-  wire::put(report.get(), "cos_head_url", response_cos_head_url);
+  if (operation_subcommand == 60) {
+    wire::put(report.get(), "cos_download_url", response_cos_download_url);
+    wire::put(report.get(), "cos_upload_url", response_cos_upload_url);
+    wire::put(report.get(), "cos_file_size_limit_in_kb",
+              int64_t(response_cos_file_size_limit_in_kb));
+  }
   json_object_object_add(report.get(), "peer", response_peer.release());
   json_object_object_add(report.get(), "devices", devices.release());
   if (getenv("WETYPE_PENDING_FILE_INVITE"))
