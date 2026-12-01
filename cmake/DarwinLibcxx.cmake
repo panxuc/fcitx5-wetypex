@@ -18,6 +18,9 @@ if(WETYPE_DARWIN_LIBCXX_ROOT)
 else()
   include(ExternalProject)
   set(WETYPE_LLVM_VERSION 18.1.8)
+  # GitHub's release download may redirect to an expired signed asset URL.
+  # A fresh query retries the official asset with the same verified content.
+  string(RANDOM LENGTH 16 ALPHABET 0123456789abcdef llvm_asset_nonce)
   foreach(component libcxx libcxxabi cmake runtimes)
     if(component STREQUAL "libcxx")
       set(hash bdecf90be0072bc720fd5c9c8ab061cdb197edd0c8ad3e170dc3e6bfaa49f388)
@@ -28,8 +31,9 @@ else()
     else()
       set(hash 9997c2e91e5438e2963306ba5019d85b5384b467535632738d8670ced8f07cb3)
     endif()
+    set(llvm_asset_url "https://github.com/llvm/llvm-project/releases/download/llvmorg-${WETYPE_LLVM_VERSION}/${component}-${WETYPE_LLVM_VERSION}.src.tar.xz")
     FetchContent_Declare(wetypex_${component}
-      URL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${WETYPE_LLVM_VERSION}/${component}-${WETYPE_LLVM_VERSION}.src.tar.xz"
+      URL "${llvm_asset_url}" "${llvm_asset_url}?wetypex-fetch=${llvm_asset_nonce}"
       URL_HASH "SHA256=${hash}")
     FetchContent_GetProperties(wetypex_${component})
     if(NOT wetypex_${component}_POPULATED)
