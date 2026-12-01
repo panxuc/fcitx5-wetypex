@@ -3,6 +3,7 @@
 #include <QFile>
 #include <QGuiApplication>
 #include <QImage>
+#include <QImageReader>
 #include <QTimer>
 #include <cstdio>
 #include <csignal>
@@ -40,6 +41,19 @@ static int clipboardProtocols() {
   if (protocols.ext)
     std::puts("ext_data_control_manager_v1");
   return 0;
+}
+
+static QImage decodeClipboardImage(const QByteArray &bytes) {
+  QBuffer source;
+  source.setData(bytes);
+  source.open(QIODevice::ReadOnly);
+  QImageReader reader(&source);
+  const auto size = reader.size();
+  // Bound decoded pixels before allocating, including with Qt 5.
+  constexpr qint64 MaxPixels = 32 * 1024 * 1024;
+  if (size.isEmpty() || qint64(size.width()) * size.height() > MaxPixels)
+    return {};
+  return reader.read();
 }
 
 int main(int argc, char **argv) {
@@ -99,7 +113,7 @@ int main(int argc, char **argv) {
                           : 65536))
     return 2;
   if (arguments.contains("--normalize-image")) {
-    const QImage image = QImage::fromData(bytes);
+    const QImage image = decodeClipboardImage(bytes);
     QBuffer output;
     output.open(QIODevice::WriteOnly);
     if (image.isNull() || !image.save(&output, "PNG") ||
@@ -112,7 +126,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (arguments.contains("--image")) {
-    const QImage image = QImage::fromData(bytes);
+    const QImage image = decodeClipboardImage(bytes);
     if (image.isNull())
       return 2;
     QGuiApplication::clipboard()->setImage(image, QClipboard::Clipboard);
