@@ -201,6 +201,9 @@ if(Fcitx5Core_VERSION VERSION_GREATER_EQUAL "5.1")
   # Recent Fcitx headers use span/ranges; older stable SDKs work with C++17.
   set_target_properties(wetypex fcitx5-wetypex-settings PROPERTIES CXX_STANDARD 20)
 endif()
+if(Fcitx5Core_VERSION VERSION_GREATER_EQUAL "5.1.22")
+  target_compile_definitions(wetypex PRIVATE WETYPE_HAVE_XKB_STATE_MASK)
+endif()
 target_link_libraries(wetypex PRIVATE Fcitx5::Core Fcitx5::Config Fcitx5::Utils
   Fcitx5::Module::Clipboard Fcitx5::Module::Spell LibIME::Pinyin PkgConfig::JSONC)
 target_compile_definitions(wetypex PRIVATE WETYPE_LAUNCHER="${CMAKE_INSTALL_FULL_BINDIR}/fcitx5-wetypex-backend")

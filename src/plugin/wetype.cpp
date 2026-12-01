@@ -279,6 +279,7 @@ struct State : InputContextProperty {
        vMode = false, vCalculator = false;
   std::optional<bool> englishPunctuation;
   bool languageInitialized = false;
+  bool capsLock = false, capsLockFromDisplay = false;
   uint32_t physicalModifiers = 0;
   std::set<KeySym> heldModifierKeys;
   uint8_t pressedShifts = 0;
@@ -423,6 +424,9 @@ class WeType : public InputMethodEngineV2 {
   SimpleAction settingsAction_;
   Connection settingsConnection_;
   Connection commitFilterConnection_;
+#if defined(WETYPE_HAVE_XKB_STATE_MASK)
+  Connection xkbStateConnection_;
+#endif
   bool spacingBypass_ = false;
   template <typename T> struct ScopedRestore {
     T &value;
@@ -3739,6 +3743,23 @@ public:
                 orig = applyAutoSpace(orig, beforeWindow(ic, s));
               rememberSpacing(ic, s, lastScalar(orig));
             });
+#if defined(WETYPE_HAVE_XKB_STATE_MASK)
+    xkbStateConnection_ = instance_->connect<Instance::XkbStateMaskChanged>(
+        [this](const std::string &display, const auto &, const auto &mask) {
+          auto *ic = instance_->lastFocusedInputContext();
+          if (!ic || !ic->hasFocus() || ic->display() != display ||
+              ic->capabilityFlags().test(CapabilityFlag::Password))
+            return;
+          const auto *entry = instance_->inputMethodEntry(ic);
+          if (!entry || entry->uniqueName() != "wetypex")
+            return;
+          auto *s = state(ic);
+          if (!s->active)
+            return;
+          s->capsLockFromDisplay = mask.has_value();
+          setCapsLock(ic, s, lockedCaps(mask));
+        });
+#endif
     // Fcitx global triggers run before the engine. Own explicitly configured
     // shortcuts and bare language modifiers so their ordered commits survive.
     languageModifierWatcher_ = instance_->watchEvent(
@@ -3897,13 +3918,15 @@ public:
   }
   std::string subModeIconImpl(const InputMethodEntry &, InputContext &ic) override {
     const auto *s = state(&ic);
-    return s->english ? "fcitx5-wetypex-en"
+    return s->english ? (s->capsLock ? "fcitx5-wetypex-en-caps"
+                                    : "fcitx5-wetypex-en")
                       : s->traditional ? "fcitx5-wetypex-traditional"
                                        : "fcitx5-wetypex-zh";
   }
   std::string subModeLabelImpl(const InputMethodEntry &, InputContext &ic) override {
     const auto *s = state(&ic);
-    return s->english ? "英" : s->traditional ? "繁" : "中";
+    return s->english ? (s->capsLock ? "A" : "a")
+                      : s->traditional ? "繁" : "中";
   }
   const Configuration *
   getConfigForInputMethod(const InputMethodEntry &) const override {
@@ -3976,6 +3999,9 @@ public:
     }
   }
   ~WeType() override {
+#if defined(WETYPE_HAVE_XKB_STATE_MASK)
+    xkbStateConnection_.disconnect();
+#endif
     for (auto &[id, ref] : contexts_)
       if (auto *ic = ref.get())
         releaseForwardedKeys(ic, ic->propertyFor(&factory_));
@@ -3995,6 +4021,13 @@ public:
       stopSync();
     auto *ic = e.inputContext();
     auto *current = state(ic);
+    current->capsLock = current->capsLockFromDisplay = false;
+#if defined(WETYPE_HAVE_XKB_STATE_MASK)
+    if (const auto mask = instance_->xkbStateMask(ic->display())) {
+      current->capsLockFromDisplay = true;
+      current->capsLock = lockedCaps(mask);
+    }
+#endif
     if (vModeSession_ == current->id && current->vMode && vModeFocusDeadline_ &&
         now(CLOCK_MONOTONIC) >= vModeFocusDeadline_)
       cancelVMode(ic, "toolbar focus grace expired before activation");
@@ -4252,11 +4285,21 @@ public:
            key.checkKeyList(instance_->globalConfig().defaultNextCandidate());
   }
   std::string modeDescription(const State *s) const {
-    return std::string(s->english ? "英文" : "中文") +
-           (s->traditional ? " · 繁体" : " · 简体") +
+    return std::string(s->english ? (s->capsLock ? "英文 · 大写锁定" : "英文")
+                                  : (s->traditional ? "中文 · 繁体" : "中文 · 简体")) +
            (s->fullWidth ? " · 全角" : " · 半角") +
            (s->english || (!s->fullWidth && englishPunctuation(s))
                 ? " · 英文标点" : " · 中文标点");
+  }
+#if defined(WETYPE_HAVE_XKB_STATE_MASK)
+  static bool lockedCaps(
+      const std::optional<std::tuple<uint32_t, uint32_t, uint32_t>> &mask) {
+    return mask && (std::get<2>(*mask) & uint32_t(KeyState::CapsLock));
+  }
+#endif
+  static void setCapsLock(InputContext *ic, State *s, bool locked) {
+    if (std::exchange(s->capsLock, locked) != locked && s->english)
+      ic->updateUserInterface(UserInterfaceComponent::StatusArea);
   }
   void modeChanged(InputContext *ic, State *s, bool notify = true) {
     ic->updateUserInterface(UserInterfaceComponent::StatusArea);
@@ -4372,6 +4415,11 @@ public:
     }
     if (!s->active || ic->capabilityFlags().test(CapabilityFlag::Password))
       return;
+    // The lock key itself may carry the modifier state before the toggle.
+    // Older frontends can report the updated state with the next real key.
+    if (!s->capsLockFromDisplay && !replayingKeys_ && !e.isRelease() &&
+        e.origKey().code() && e.origKey().sym() != FcitxKey_Caps_Lock)
+      setCapsLock(ic, s, e.origKey().states().test(KeyState::CapsLock));
     ScopedRestore<const KeyEvent *> restoreKey(currentKeyEvent_);
     currentKeyEvent_ = &e;
     PassedKeyTracker track{this, ic, s, e};
