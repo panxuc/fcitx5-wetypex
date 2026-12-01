@@ -5,6 +5,7 @@ import base64
 import ctypes
 import ctypes.util
 import hashlib
+import http.client
 import json
 import os
 import pathlib
@@ -74,7 +75,7 @@ clipboard_owner = None
 wl_copy = shutil.which("wl-copy") if os.environ.get("WAYLAND_DISPLAY") else None
 wl_paste = shutil.which("wl-paste") if os.environ.get("WAYLAND_DISPLAY") else None
 
-_COS_MAX_ENCRYPTED_BYTES = 10485760
+_MAX_IMAGE_BYTES = 8 * 1024 * 1024
 _COS_MAX_JSON_BYTES = 16384
 _libcrypto_cache = None
 
@@ -83,7 +84,7 @@ def _load_libcrypto():
     global _libcrypto_cache
     if _libcrypto_cache is not None:
         return _libcrypto_cache
-    candidates = ["libcrypto.so.3", "libcrypto.so.1.1"]
+    candidates = ["libcrypto.so.4", "libcrypto.so.3", "libcrypto.so.1.1"]
     found = ctypes.util.find_library("crypto")
     if found and found not in candidates:
         candidates.append(found)
@@ -154,71 +155,90 @@ def aes_128_ctr(key, data, encrypt=True):
         lib.EVP_CIPHER_CTX_free(ctx)
 
 
+def _clipboard_md5(data):
+    # MD5 is the checksum carried by this protocol.
+    if sys.version_info >= (3, 9):
+        return hashlib.md5(data, usedforsecurity=False).hexdigest()
+    return hashlib.md5(data).hexdigest()
+
+
 def _is_allowed_cos_url(url):
-    if not isinstance(url, str) or not url or len(url) > 4096:
+    if (not isinstance(url, str) or not url or len(url) > 4096 or
+            not url.isascii() or any(ord(c) <= 32 or ord(c) == 127 for c in url)):
         return False
     try:
         parsed = urllib.parse.urlsplit(url)
+        return (parsed.scheme == "https" and parsed.port in (None, 443) and
+                parsed.username is None and parsed.password is None and
+                not parsed.fragment and len(parsed.path) > 1 and
+                re.fullmatch(r"(?:[a-z0-9-]+\.)?cos\.[a-z0-9-]+\.myqcloud\.com",
+                             parsed.hostname or "") is not None)
     except ValueError:
         return False
-    if parsed.scheme != "https" or parsed.username or parsed.password:
-        return False
-    host = (parsed.hostname or "").lower().rstrip(".")
-    return host == "myqcloud.com" or host.endswith(".myqcloud.com")
 
 
-class _SafeCosRedirectHandler(urllib.request.HTTPRedirectHandler):
+class _CosRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not _is_allowed_cos_url(newurl):
-            raise urllib.error.URLError("disallowed COS redirect target")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        # A presigned request binds the method and object URL.
+        return None
 
 
-def _cos_download(url, max_bytes=_COS_MAX_ENCRYPTED_BYTES):
+def _cos_request(url, ciphertext=None):
     if not _is_allowed_cos_url(url):
-        raise ValueError("disallowed COS download URL")
-    opener = urllib.request.build_opener(_SafeCosRedirectHandler)
-    request = urllib.request.Request(url, method="GET")
-    with opener.open(request, timeout=15) as response:
-        if not 200 <= response.status < 300:
-            raise urllib.error.HTTPError(
-                url, response.status, "unexpected status", response.headers, None)
+        raise ValueError("disallowed COS URL")
+    opener = urllib.request.build_opener(_CosRedirectHandler)
+    request = urllib.request.Request(url, data=ciphertext,
+                                     method="GET" if ciphertext is None else "PUT")
+    return opener.open(request, timeout=10)
+
+
+def _cos_download(url):
+    deadline = time.monotonic() + 20
+    with _cos_request(url) as response:
         content_length = response.headers.get("Content-Length")
-        if content_length and content_length.isdigit() and int(content_length) > max_bytes:
-            raise ValueError("COS payload exceeds limit")
-        chunks = []
-        total = 0
+        if content_length is not None:
+            if not content_length.isdecimal() or len(content_length) > 10:
+                raise ValueError("invalid COS content length")
+            if not 0 < int(content_length) <= _MAX_IMAGE_BYTES:
+                raise ValueError("COS payload exceeds limit")
+        payload = bytearray()
         while True:
-            chunk = response.read(65536)
+            if time.monotonic() > deadline:
+                raise TimeoutError("COS image download timed out")
+            chunk = response.read1(min(65536, _MAX_IMAGE_BYTES + 1 - len(payload)))
             if not chunk:
                 break
-            total += len(chunk)
-            if total > max_bytes:
+            payload.extend(chunk)
+            if len(payload) > _MAX_IMAGE_BYTES:
                 raise ValueError("COS payload exceeds limit")
-            chunks.append(chunk)
-        return b"".join(chunks)
+        if content_length is not None and len(payload) != int(content_length):
+            raise ConnectionError("incomplete COS image download")
+        return payload
 
 
-def _cos_upload(url, ciphertext):
-    if not _is_allowed_cos_url(url):
-        raise ValueError("disallowed COS upload URL")
-    opener = urllib.request.build_opener(_SafeCosRedirectHandler)
-    request = urllib.request.Request(url, data=ciphertext, method="PUT")
-    with opener.open(request, timeout=20) as response:
-        if not 200 <= response.status < 300:
-            raise urllib.error.HTTPError(
-                url, response.status, "unexpected status", response.headers, None)
-
-
-def _send_image_cos(group_id, png_bytes):
-    """Upload AES-128-CTR encrypted PNG to COS and notify the group as type 6."""
+def _send_clipboard_file(command, group_id, payload):
+    sent = {"ok": False}
     try:
-        md5_hex = hashlib.md5(png_bytes).hexdigest()
+        with tempfile.NamedTemporaryFile(dir=state_dir) as transfer:
+            transfer.write(payload)
+            transfer.flush()
+            sent = call(command, str(group_id), transfer.name)
+    except OSError:
+        pass
+    return sent
+
+
+def _send_image_cos(group_id, local, environment):
+    """Upload AES-128-CTR encrypted PNG to COS and notify the group as type 6."""
+    png_bytes = local[1]
+    try:
+        md5_hex = _clipboard_md5(png_bytes)
         key = os.urandom(16)
+        object_name = f"linux_{os.urandom(8).hex()}.png"
         ciphertext = aes_128_ctr(key, png_bytes, encrypt=True)
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError, AttributeError):
         return None
-    param = json.dumps({"log_fully_custom_path": f"mac_{int(time.time() * 1000)}.png"})
+    param = json.dumps({"log_fully_custom_path": object_name})
     token = call("apply-cos-token", param)
     if not token.get("ok"):
         return None
@@ -226,29 +246,28 @@ def _send_image_cos(group_id, png_bytes):
     download_url = token.get("download_url", "")
     if not _is_allowed_cos_url(upload_url) or not _is_allowed_cos_url(download_url):
         return None
-    limit_kb = int(token.get("file_size_limit_in_kb") or 0)
+    limit_kb = token.get("file_size_limit_in_kb", 0)
+    if type(limit_kb) is not int or limit_kb < 0:
+        return None
     if limit_kb > 0 and len(ciphertext) > limit_kb * 1024:
         return None
     try:
-        _cos_upload(upload_url, ciphertext)
-    except (OSError, urllib.error.URLError, ValueError):
+        with _cos_request(upload_url, ciphertext):
+            pass
+    except (OSError, http.client.HTTPException, ValueError):
         return None
+    if not clipboard_matches(local, environment):
+        return {"ok": False}
     descriptor = {
         "version": 1,
         "path": download_url,
         "md5": md5_hex,
         "key": base64.b64encode(key).decode("ascii"),
     }
-    json_path = state_dir / "clipboard-cos-outbox.json"
-    try:
-        atomic_json(json_path, descriptor)
-        sent = call("send-image-cos", str(group_id), str(json_path))
-    finally:
-        try:
-            json_path.unlink()
-        except FileNotFoundError:
-            pass
-    return sent if sent.get("ok") else None
+    # Once notification is attempted it may have reached the group. Keep the
+    # next poll on the same protocol instead of immediately publishing type 5.
+    return _send_clipboard_file("send-image-cos", group_id,
+                                json.dumps(descriptor).encode("utf-8"))
 
 
 def _decode_remote_image(remote_type, remote_binary):
@@ -256,6 +275,8 @@ def _decode_remote_image(remote_type, remote_binary):
 
     Returns (bytes_or_empty, permanent_skip_on_empty).
     """
+    if len(remote_binary) > ((_MAX_IMAGE_BYTES + 2) // 3) * 4:
+        return b"", True
     try:
         raw = base64.b64decode(remote_binary, validate=True)
     except (ValueError, base64.binascii.Error):
@@ -265,14 +286,17 @@ def _decode_remote_image(remote_type, remote_binary):
             return b"", True
         try:
             meta = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             return b"", True
-        if not isinstance(meta, dict):
+        if (not isinstance(meta, dict) or type(meta.get("version")) is not int or
+                meta["version"] != 1):
             return b"", True
         path = meta.get("path", "")
         key_b64 = meta.get("key", "")
-        expected_md5 = str(meta.get("md5", "")).strip().lower()
-        if not _is_allowed_cos_url(path) or not isinstance(key_b64, str):
+        expected_md5 = meta.get("md5", "")
+        if (not _is_allowed_cos_url(path) or not isinstance(key_b64, str) or
+                len(key_b64) != 24 or not isinstance(expected_md5, str) or
+                not re.fullmatch(r"[0-9a-fA-F]{32}", expected_md5)):
             return b"", True
         try:
             key = base64.b64decode(key_b64, validate=True)
@@ -283,18 +307,18 @@ def _decode_remote_image(remote_type, remote_binary):
         try:
             ciphertext = _cos_download(path)
         except urllib.error.HTTPError as error:
-            return b"", error.code in (400, 403, 404, 410)
-        except (OSError, urllib.error.URLError):
+            return b"", error.code < 500 and error.code not in (408, 429)
+        except (OSError, http.client.HTTPException):
             return b"", False
         except ValueError:
             return b"", True
         try:
             raw = aes_128_ctr(key, ciphertext, encrypt=False)
-        except (OSError, RuntimeError, ValueError):
-            return b"", False
-        if expected_md5 and hashlib.md5(raw).hexdigest() != expected_md5:
+            if _clipboard_md5(raw) != expected_md5.lower():
+                return b"", True
+        except (OSError, RuntimeError, ValueError, AttributeError):
             return b"", True
-    if not (0 < len(raw) <= 8388608):
+    if not (0 < len(raw) <= _MAX_IMAGE_BYTES):
         return b"", True
     return raw, True
 
@@ -388,7 +412,7 @@ def _local_clipboard_silently(environment):
     # A native pasteboard holds one logical item. Prefer its image
     # representation, like the original macOS ClipboardMonitor, then text.
     image = clipboard_command([clipboard_helper, "--read-image"], x11)
-    if image and image.returncode == 0 and 0 < len(image.stdout) <= 8388608:
+    if image and image.returncode == 0 and 0 < len(image.stdout) <= _MAX_IMAGE_BYTES:
         return "image", image.stdout, hashlib.sha256(image.stdout).hexdigest()
     if image is None or image.returncode not in (0, 1):
         _x11_environment_cache = None
@@ -430,7 +454,7 @@ def local_clipboard(environment):
             result = clipboard_command(
                 [wl_paste, "--no-newline", "--type", "image/png"],
                 environment)
-            if result and result.returncode == 0 and 0 < len(result.stdout) <= 8388608:
+            if result and result.returncode == 0 and 0 < len(result.stdout) <= _MAX_IMAGE_BYTES:
                 return "image", result.stdout, hashlib.sha256(result.stdout).hexdigest()
             return None
         if any(item.startswith("text/") or item in ("UTF8_STRING", "STRING")
@@ -458,7 +482,7 @@ def local_clipboard(environment):
     # several representations. Prefer its image representation, like the
     # original macOS ClipboardMonitor, then fall back to UTF-8 text.
     image = clipboard_command([clipboard_helper, "--read-image"], environment)
-    if image and image.returncode == 0 and 0 < len(image.stdout) <= 8388608:
+    if image and image.returncode == 0 and 0 < len(image.stdout) <= _MAX_IMAGE_BYTES:
         return "image", image.stdout, hashlib.sha256(image.stdout).hexdigest()
     if image is None or image.returncode != 1:
         return None
@@ -484,16 +508,19 @@ def stop_clipboard_owner():
             clipboard_owner.wait()
     clipboard_owner = None
 
+def clipboard_matches(expected, environment):
+    current = local_clipboard(environment)
+    return (current is not None and current[0] == expected[0] and
+            current[2] == expected[2])
+
+
 def set_remote_clipboard(kind, content, environment, expected=None):
     global clipboard_owner, _x11_environment_cache
     # Decoding or normalizing a remote image can take time. Do not overwrite a
     # local copy that happened since the baseline was read, or after a read
     # failure. Keep the remote cursor unchanged so the next poll can retry.
-    if expected is not None:
-        current = local_clipboard(environment)
-        if (current is None or current[0] != expected[0] or
-                current[2] != expected[2]):
-            return False
+    if expected is not None and not clipboard_matches(expected, environment):
+        return False
     needs_surface = surface_required(environment)
     if needs_surface:
         environment = _x11_environment(environment)
@@ -561,7 +588,11 @@ while True:
     # clipboard unless the paired device group currently has clipboard sync on.
     group = call("group-info", str(last_remote_version))
     if group.get("ok"):
-        atomic_json(state_dir / "sync-state.json", group)
+        # Readers of the persisted snapshot only need the group state.
+        # Clipboard payloads can contain an image key and a signed COS URL.
+        atomic_json(state_dir / "sync-state.json",
+                    {key: value for key, value in group.items()
+                     if key not in ("clipboard", "clipboard_binary")})
         core_sync_requested = False
         core_sync_error = ''
         try:
@@ -630,14 +661,11 @@ while True:
                     last_local_digest = local_digest
                     sent = {}
                 elif local_kind == "image":
-                    sent = _send_image_cos(group_id, local[1])
-                    if not sent:
-                        image_path = state_dir / "clipboard-outbox.png"
-                        temporary = image_path.with_suffix(".png.tmp")
-                        temporary.write_bytes(local[1])
-                        temporary.chmod(0o600)
-                        temporary.replace(image_path)
-                        sent = call("send-image", str(group_id), str(image_path))
+                    sent = _send_image_cos(group_id, local, helper_environment)
+                    if sent is None:
+                        sent = {}
+                        if clipboard_matches(local, helper_environment):
+                            sent = _send_clipboard_file("send-image", group_id, local[1])
                 else:
                     sent = call("send-clipboard", str(group_id),
                                 local[1].decode("utf-8"))
@@ -666,7 +694,7 @@ while True:
                     if normalized is None:
                         image = b""
                     elif (normalized.returncode != 0 or not normalized.stdout or
-                          len(normalized.stdout) > 8388608):
+                          len(normalized.stdout) > _MAX_IMAGE_BYTES):
                         image = b""
                         last_remote_version = version
                     else:
