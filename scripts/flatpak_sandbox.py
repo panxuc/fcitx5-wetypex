@@ -89,6 +89,7 @@ def main(arguments):
     path_variables = {'HOME', 'WETYPE_SUPPORT_DIR', 'WETYPE_WORK_DIR',
                       'WETYPE_IDENTITY_FILE', 'WETYPE_P2P_INFO_FILE',
                       'WETYPE_VOICE_FILE', 'WETYPE_SEND_CLIPBOARD_IMAGE',
+                      'WETYPE_SEND_CLIPBOARD_IMAGE_COS',
                       'WETYPE_FLURRY_DOWNLOAD_DIR', 'WETYPE_FLURRY_TEMP_DIR',
                       'WETYPE_AUX_RUNTIME', 'WETYPE_FLURRY_REMOTE_CA_FILE',
                       'WETYPE_WXP2P_DISPATCH_FILE', 'WETYPE_VAD_DIR'}
