@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Download verified WeTypeX release updates for the current Linux family."""
 
+import argparse
 import fcntl
 import hashlib
 import html
@@ -348,14 +349,24 @@ def check_only():
 
 
 def main():
-    if '--check-only' in sys.argv:
+    parser = argparse.ArgumentParser(
+        description='Check for compatible WeTypeX runtime and package updates.',
+        allow_abbrev=False,
+    )
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--check-only', action='store_true',
+                       help='report the current and available package versions without downloading')
+    modes.add_argument('--force', action='store_true',
+                       help='check immediately and offer to install any verified package update')
+    args = parser.parse_args()
+    if args.check_only:
         print(json.dumps(check_only(), ensure_ascii=False))
         return 0
     config_home = pathlib.Path(
         os.environ.get("XDG_CONFIG_HOME", pathlib.Path.home() / ".config")
     )
     config = read_json(config_home / "fcitx5/wetypex.json")
-    if not config.get("auto_update", True) and "--force" not in sys.argv:
+    if not config.get("auto_update", True) and not args.force:
         return 0
 
     cache_home = pathlib.Path(
@@ -373,13 +384,13 @@ def main():
         lock.close()
         return 0
     try:
-        check_runtime_update(root)
-        return check_update(root) if PACKAGE_UPDATES else 0
+        check_runtime_update(root, args.force)
+        return check_update(root, args.force) if PACKAGE_UPDATES else 0
     finally:
         lock.close()
 
 
-def check_runtime_update(update_root):
+def check_runtime_update(update_root, force):
     """Only prepare profiles shipped with this adapter; activation waits for idle."""
     data = pathlib.Path(os.environ.get('XDG_DATA_HOME', pathlib.Path.home() / '.local/share'))
     root = data / 'fcitx5-wetypex'
@@ -388,7 +399,7 @@ def check_runtime_update(update_root):
     now = int(time.time())
     adapter = CURRENT_VERSION + '-' + CURRENT_PACKAGE_RELEASE
     state = read_json(state_path)
-    if ('--force' not in sys.argv and state.get('adapter') == adapter and
+    if (not force and state.get('adapter') == adapter and
             now < timestamp(state.get('next_check', 0))):
         return
     setup = '@CMAKE_INSTALL_FULL_BINDIR@/fcitx5-wetypex-setup'
@@ -414,7 +425,7 @@ def check_runtime_update(update_root):
         atomic_json(state_path, dict(adapter=adapter, next_check=now + RETRY_INTERVAL))
 
 
-def check_update(root):
+def check_update(root, force):
     state_path = root / "state.json"
     state = read_json(state_path)
     interrupted = pathlib.Path(state.get('partial', ''))
@@ -422,7 +433,7 @@ def check_update(root):
             package_version(interrupted.name[:-5]) and not interrupted.is_symlink()):
         interrupted.unlink(missing_ok=True)
     now = int(time.time())
-    if "--force" not in sys.argv and now < timestamp(state.get("next_check", 0)):
+    if not force and now < timestamp(state.get("next_check", 0)):
         return 0
     try:
         family = linux_family()
@@ -504,7 +515,7 @@ def check_update(root):
         # Keep the verified download even if the desktop cannot show a prompt.
         atomic_json(state_path, receipt)
         if (os.environ.get("WETYPE_UPDATE_NO_NOTIFY") != "1" and
-                (state.get('notified_sha256') != digest or '--force' in sys.argv)):
+                (state.get('notified_sha256') != digest or force)):
             shown = notify_and_offer_install(
                 package, release["tag_name"].lstrip("v"), family
             )
