@@ -62,6 +62,12 @@ VS Code、Code OSS、VSCodium 和应用明确标记为“禁止拼写检查”�
 
 外观设置会更新 Fcitx5 Classic UI 的 WeTypeX 主题项。其他输入法与 WeTypeX 共用 Classic UI，主题切换也会改变它们的候选窗口。希望由桌面主题统一管理时，Nix 用户可设置 `enableWeTypeTheme = false`。
 
+### GNOME 多行候选
+
+在 GNOME Shell 上使用 [KimPanel](https://github.com/wzukhh/kimpanel-wetypex) 绘制候选时，可在扩展设置里调整“展开候选行数”。默认 1 行，翻页键直接切换候选页。设为 2–5 行后，按下一页键展开候选，后续翻页键在行间移动。每行的候选数取自 WeTypeX 的“每页候选”。数字键选择当前行对应的候选，鼠标可点选任意可见行。按 `Esc` 收起候选并保留正在输入的拼音。
+
+此功能适用于全拼和双拼的 Kimpanel 候选。使用其他候选面板或由应用自行绘制时，继续单行翻页。
+
 设置窗口可拖动右下角调整大小，双击顶部最大化或恢复；首次打开时适配屏幕可用区域，内容溢出时出现滚动条。Qt 5.12 构建使用系统窗口边框拖动和缩放。
 
 ## 语音输入

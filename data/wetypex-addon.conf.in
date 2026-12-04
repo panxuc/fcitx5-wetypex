@@ -8,5 +8,6 @@ Type=SharedLibrary
 OnDemand=False
 Configurable=True
 
-[OptionalDependencies]
+[Addon/OptionalDependencies]
 0=spell
+1=dbus

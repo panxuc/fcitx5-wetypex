@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cctype>
 #include <clipboard_public.h>
+#include <dbus_public.h>
 #include <csignal>
 #include <cstddef>
 #include <cstdlib>
@@ -14,6 +15,8 @@
 #include <ctime>
 #include <cwchar>
 #include <fcitx-utils/capabilityflags.h>
+#include <fcitx-utils/dbus/objectvtable.h>
+#include <fcitx-utils/dbus/servicewatcher.h>
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysym.h>
@@ -242,6 +245,37 @@ struct DeferredKey {
   bool applicationForwarded = false;
 };
 enum class VMenu { None, Main, Clipboard, Hotwords, SymbolGroups, Symbols };
+// Private layout extension negotiated through the panel's session bus name.
+constexpr uint32_t kCandidateGridLayout = 0x40000000;
+constexpr uint32_t kCandidateGridFrameMask = 0x03ffffff;
+constexpr char kCandidateGridService[] = "org.fcitx.WeTypeX.CandidateGrid";
+constexpr char kCandidateGridPanelPath[] = "/org/kde/impanel/candidate_grid";
+
+static size_t candidateArraySize(json_object *array) {
+  return array && json_object_is_type(array, json_type_array)
+             ? json_object_array_length(array) : 0;
+}
+class CandidateGridSelection : public dbus::ObjectVTable<CandidateGridSelection> {
+  Instance *instance_;
+
+public:
+  explicit CandidateGridSelection(Instance *instance) : instance_(instance) {}
+
+  void select(int32_t layout, int32_t slot) {
+    auto *ic = instance_->lastFocusedInputContext();
+    if (!ic || !ic->hasFocus() || slot < 0)
+      return;
+    const auto list = ic->inputPanel().candidateList();
+    // The frame is carried by the displayed layout. Ignore a click on a
+    // frame invalidated by a new spelling, focus change or cloud refresh.
+    if (list && (uint32_t(layout) & kCandidateGridLayout) &&
+        int32_t(list->layoutHint()) == layout && slot < list->size())
+      list->candidate(slot).select(ic);
+  }
+
+  FCITX_OBJECT_VTABLE_METHOD(select, "Select", "ii", "");
+};
+
 struct State : InputContextProperty {
   uint64_t id, epoch = 1, seq = 0, applied = 0, revision = 0, inputSeq = 0;
   uint64_t appliedUpdate = 0;
@@ -250,6 +284,11 @@ struct State : InputContextProperty {
   bool initialPanelShown = false;
   uint64_t cloudPollUntil = 0, lastCloudPoll = 0;
   int candidatePage = 0, candidateCursor = 0;
+  bool candidateGrid = false;
+  int candidateGridStart = 0;
+  int candidateTotal = 0;
+  uint64_t candidateFetch = 0;
+  int pendingCandidateRow = -1;
   wire::Json candidates, cloudFlags;
   std::string preedit;
   std::string englishWord;
@@ -324,6 +363,10 @@ struct State : InputContextProperty {
   State(uint64_t n, InputContext &context) : id(n), ic(context.watch()) {}
 };
 static void clearDisplayState(State *state) {
+  state->candidateGrid = false;
+  state->candidateTotal = 0;
+  state->candidateFetch = 0;
+  state->pendingCandidateRow = -1;
   state->candidates.reset();
   state->cloudFlags.reset();
   state->displayPreedit.clear();
@@ -468,6 +511,12 @@ class WeType : public InputMethodEngineV2 {
   uint64_t vModeFocusDeadline_ = 0;
   bool vModeFallbackPending_ = false;
   std::string inbound_, outbound_;
+  int candidateGridRows_ = 1;
+  uint32_t candidateGridFrame_ = uint32_t(now(CLOCK_MONOTONIC)) & kCandidateGridFrameMask;
+  std::unique_ptr<CandidateGridSelection> candidateGridSelection_;
+  std::unique_ptr<dbus::ServiceWatcher> candidatePanelWatcher_;
+  std::unique_ptr<dbus::ServiceWatcherEntry> candidatePanelWatch_;
+  std::unique_ptr<dbus::Slot> candidateRowsSignal_, candidateRowsRequest_;
   bool voiceRecording_ = false, voiceHold_ = false, voicePending_ = false;
   uint64_t voiceSession_ = 0, voiceEpoch_ = 0;
   uint64_t voiceStatusUntil_ = 0;
@@ -3411,8 +3460,13 @@ class WeType : public InputMethodEngineV2 {
     // Cloud-result polls refresh that same list and must preserve the user's
     // position; every actual engine operation starts again from the first
     // candidate, as on the native Windows/macOS clients.
-    if (std::string_view(op) != "poll")
+    if (std::string_view(op) != "poll") {
       s->candidatePage = s->candidateCursor = 0;
+      s->candidateGrid = false;
+      s->candidateTotal = 0;
+      s->candidateFetch = 0;
+      s->pendingCandidateRow = -1;
+    }
     if (std::string_view(op) != "select" && std::string_view(op) != "poll") {
       s->selectionPending = false;
       s->deferredKeys.clear();
@@ -3640,19 +3694,94 @@ class WeType : public InputMethodEngineV2 {
             s->cursorStops.push_back(size_t(stop));
         }
       }
-    s->revision = wire::number(j.get(), "revision");
-    s->candidates.reset(json_object_get(wire::get(j.get(), "candidates")));
-    s->cloudFlags.reset(json_object_get(wire::get(j.get(), "cloud")));
+    const auto revision = uint64_t(wire::number(j.get(), "revision"));
+    const auto offset = size_t(std::max<int64_t>(0, wire::number(j.get(), "candidate_offset")));
+    auto *incoming = wire::get(j.get(), "candidates");
+    auto *flags = wire::get(j.get(), "cloud");
+    const auto loaded = candidateArraySize(s->candidates.get());
+    if (seq >= s->candidateFetch)
+      s->candidateFetch = 0;
+    if (revision != s->revision)
+      s->pendingCandidateRow = -1;
+    if (!offset && (revision != s->revision || !s->candidates ||
+                    candidateArraySize(incoming) >= loaded)) {
+      s->candidates.reset(json_object_get(incoming));
+      s->cloudFlags.reset(json_object_get(flags));
+    } else if (offset == loaded && revision == s->revision &&
+               s->candidates && s->cloudFlags &&
+               candidateArraySize(incoming) == candidateArraySize(flags)) {
+      for (size_t i = 0; i < candidateArraySize(incoming); ++i) {
+        json_object_array_add(s->candidates.get(),
+            json_object_get(json_object_array_get_idx(incoming, i)));
+        json_object_array_add(s->cloudFlags.get(),
+            json_object_get(json_object_array_get_idx(flags, i)));
+      }
+    }
+    s->revision = revision;
+    s->candidateTotal = std::min<int64_t>(
+        wire::number(j.get(), "candidate_total",
+                     int64_t(candidateArraySize(s->candidates.get()))),
+        INT_MAX);
+    if (s->pendingCandidateRow >= 0) {
+      const int target = s->pendingCandidateRow * pageSize_;
+      if (target < candidateDisplayCount(s)) {
+        s->candidateCursor = target;
+        s->candidatePage = s->pendingCandidateRow;
+        s->pendingCandidateRow = -1;
+      } else if (target >= s->candidateTotal) {
+        s->pendingCandidateRow = -1;
+      }
+    }
     updateCandidates(ic, s);
     panel(ic, s);
+    if (s->pendingCandidateRow >= 0 && offset && candidateArraySize(incoming))
+      fetchMoreCandidates(ic, s);
     auto deferred = std::move(s->deferredKeys);
     s->deferredKeys.clear();
     replayDeferredKeys(ic, std::move(deferred));
   }
 
+  bool canExpandCandidates(InputContext *ic) const {
+    return candidateGridRows_ > 1 &&
+           instance_->userInterfaceManager().currentUI() == "kimpanel" &&
+           !ic->capabilityFlags().test(CapabilityFlag::ClientSideInputPanel) &&
+           !ic->inputPanel().customInputPanelCallback() &&
+           !ic->inputPanel().customVirtualKeyboardCallback();
+  }
+
+  void fetchMoreCandidates(InputContext *ic, State *s) {
+    const auto loaded = candidateArraySize(s->candidates.get());
+    if (loaded && loaded < size_t(s->candidateTotal) &&
+        !s->candidateFetch && !s->selectionPending && s->inputSeq <= s->applied &&
+        send(ic, "poll", "", int(loaded), s->revision))
+      s->candidateFetch = s->seq;
+  }
+
+  int candidateDisplayCount(const State *s) const {
+    const int loaded = int(candidateArraySize(s->candidates.get()));
+    // An incomplete row at a transport boundary will be completed by the
+    // next batch. A short final row is shown only at the actual end.
+    return loaded >= pageSize_ && loaded < s->candidateTotal
+               ? loaded - loaded % pageSize_ : loaded;
+  }
+
   void updateCandidates(InputContext *ic, State *s) {
     auto list = std::make_unique<CommonCandidateList>();
-    list->setPageSize(pageSize_);
+    auto *candidates = s->candidates.get();
+    s->candidateGrid = s->candidateGrid && candidateArraySize(candidates) &&
+                       canExpandCandidates(ic);
+    const int loaded = candidateDisplayCount(s);
+    s->candidateCursor = std::clamp(s->candidateCursor, 0, std::max(0, loaded - 1));
+    if (s->candidateGrid)
+      s->candidatePage = s->candidateCursor / pageSize_;
+    const int totalRows = loaded ? (loaded - 1) / pageSize_ + 1 : 0;
+    const int firstRow = std::clamp(s->candidatePage - candidateGridRows_ + 1,
+                                    0, std::max(0, totalRows - candidateGridRows_));
+    s->candidateGridStart = s->candidateGrid ? firstRow * pageSize_ : 0;
+    const int end = s->candidateGrid
+                        ? std::min(loaded, s->candidateGridStart + candidateGridRows_ * pageSize_)
+                        : loaded;
+    list->setPageSize(s->candidateGrid ? candidateGridRows_ * pageSize_ : pageSize_);
     list->setCursorPositionAfterPaging(CursorPositionAfterPaging::ResetToFirst);
     const bool nativeLabels = *config_.appearance->labelStyle ==
                               wetype_config::CandidateLabelStyle::Fcitx;
@@ -3660,15 +3789,25 @@ class WeType : public InputMethodEngineV2 {
         nativeLabels ? Key::keyListFromString("1 2 3 4 5 6 7 8 9") : KeyList{});
     list->setLayoutHint(vertical_ ? CandidateLayoutHint::Vertical
                                   : CandidateLayoutHint::Horizontal);
-    auto *candidates = s->candidates.get();
+    if (s->candidateGrid) {
+      const auto frame = (++candidateGridFrame_ & kCandidateGridFrameMask) << 4;
+      list->setLayoutHint(static_cast<CandidateLayoutHint>(
+          kCandidateGridLayout | frame | uint32_t(pageSize_)));
+      std::vector<std::string> labels;
+      for (int i = s->candidateGridStart; i < end; ++i) {
+        const auto digit = std::to_string(i % pageSize_ + 1);
+        labels.push_back(i / pageSize_ == s->candidatePage
+                             ? nativeLabels ? digit + ". " : digit
+                             : " ");
+      }
+      list->setLabels(labels);
+    }
     auto *cloudFlags = s->cloudFlags.get();
     const bool wechat = wetype::WeChatEmoticons::isWeChat(ic->program());
     const int previewColumns = candidatePreviewColumns();
     if ((!s->preedit.empty() || s->vMode) && candidates &&
         json_object_is_type(candidates, json_type_array))
-      for (size_t i = 0;
-           i < std::min(size_t(50), json_object_array_length(candidates));
-           i++) {
+      for (size_t i = s->candidateGridStart; i < size_t(end); ++i) {
         auto *v = json_object_array_get_idx(candidates, i);
         if (json_object_is_type(v, json_type_string) &&
             json_object_get_string_len(v)) {
@@ -3680,7 +3819,7 @@ class WeType : public InputMethodEngineV2 {
                     json_object_get_boolean(flag);
           }
           std::string display =
-              nativeLabels ? std::string{}
+              nativeLabels || s->candidateGrid ? std::string{}
                            : std::to_string(list->totalSize() % pageSize_ + 1);
           if (cloud)
             display += "☁";
@@ -3693,7 +3832,10 @@ class WeType : public InputMethodEngineV2 {
           list->append<Word>(this, std::move(display), i, s->revision);
         }
       }
-    if (list->totalSize()) {
+    if (list->totalSize() && s->candidateGrid) {
+      list->setGlobalCursorIndex(s->candidateCursor - s->candidateGridStart);
+      ic->inputPanel().setCandidateList(std::move(list));
+    } else if (list->totalSize()) {
       s->candidatePage =
           std::clamp(s->candidatePage, 0, std::max(0, list->totalPages() - 1));
       const int pageBegin = s->candidatePage * pageSize_;
@@ -3713,6 +3855,37 @@ public:
           return new State(++nextId_, ic);
         }) {
     reloadSettings();
+    if (auto *addon = instance_->addonManager().addon("dbus", true)) {
+      if (auto *bus = addon->call<IDBusModule::bus>()) {
+        candidateGridSelection_ = std::make_unique<CandidateGridSelection>(instance_);
+        if (bus->addObjectVTable("/wetypex/candidate_grid",
+                                 kCandidateGridService,
+                                 *candidateGridSelection_)) {
+          candidatePanelWatcher_ = std::make_unique<dbus::ServiceWatcher>(*bus);
+          candidatePanelWatch_ = candidatePanelWatcher_->watchService(
+              kCandidateGridService,
+              [this, bus](const std::string &, const std::string &, const std::string &owner) {
+                candidateRowsSignal_.reset();
+                candidateRowsRequest_.reset();
+                candidateGridRows_ = 1;
+                if (owner.empty())
+                  return;
+                auto receiveRows = [this](dbus::Message &message) {
+                  int32_t rows = 1;
+                  if (!message.isError() && (message >> rows))
+                    candidateGridRows_ = std::clamp(rows, 1, 5);
+                  return true;
+                };
+                candidateRowsSignal_ = bus->addMatch(
+                    dbus::MatchRule(owner, kCandidateGridPanelPath,
+                                    kCandidateGridService, "RowsChanged"), receiveRows);
+                auto request = bus->createMethodCall(owner.c_str(), kCandidateGridPanelPath,
+                                                     kCandidateGridService, "GetRows");
+                candidateRowsRequest_ = request.callAsync(1000000, receiveRows);
+              });
+        }
+      }
+    }
     instance_->inputContextManager().registerProperty("wetypexState",
                                                       &factory_);
     settingsAction_.setShortText("WeTypeX 设置");
@@ -4175,9 +4348,9 @@ public:
     if (s->selectionPending || !s->active || !ic->hasFocus() ||
         ic->capabilityFlags().test(CapabilityFlag::Password))
       return;
-    auto *list = dynamic_cast<CommonCandidateList *>(
-        ic->inputPanel().candidateList().get());
-    if (revision >= 0 && (!list || index >= unsigned(list->totalSize())))
+    if (revision >= 0 &&
+        (uint64_t(revision) != s->revision ||
+         index >= candidateArraySize(s->candidates.get())))
       return;
     if (revision < 0 && s->preedit.empty())
       return;
@@ -4198,7 +4371,7 @@ public:
     auto *candidates = s->candidates.get();
     if (!candidates || !json_object_is_type(candidates, json_type_array) ||
         s->candidateCursor < 0 ||
-        size_t(s->candidateCursor) >= json_object_array_length(candidates))
+        size_t(s->candidateCursor) >= candidateArraySize(candidates))
       return false;
     auto *word = json_object_array_get_idx(candidates, s->candidateCursor);
     if (!json_object_is_type(word, json_type_string))
@@ -4244,8 +4417,10 @@ public:
     auto candidates = ic->inputPanel().candidateList();
     auto *list = dynamic_cast<CommonCandidateList *>(candidates.get());
     const int index = pageIndex < 0 && list ? std::max(list->cursorIndex(), 0)
-                                            : std::max(pageIndex, 0);
-    if (list && index < list->size()) {
+                      : s->candidateGrid ? s->candidatePage * pageSize_ -
+                                                s->candidateGridStart + pageIndex
+                                         : std::max(pageIndex, 0);
+    if (list && index >= 0 && index < list->size()) {
       list->candidate(index).select(ic);
       return true;
     }
@@ -5069,6 +5244,56 @@ public:
       return;
     }
 
+    const bool gridEligible = composing && !s->vMode && s->vMenu == VMenu::None &&
+        *config_.input->mode != wetype_config::InputMode::Wubi &&
+        canExpandCandidates(ic);
+    if (s->candidateGrid && (!gridEligible || (!commandModifiers && sym == FcitxKey_Escape))) {
+      s->candidateGrid = false;
+      s->pendingCandidateRow = -1;
+      updateCandidates(ic, s);
+      ic->updateUserInterface(UserInterfaceComponent::InputPanel);
+      if (gridEligible) {
+        e.filterAndAccept();
+        return;
+      }
+      list = dynamic_cast<CommonCandidateList *>(ic->inputPanel().candidateList().get());
+    }
+    if (gridEligible && list && !commandModifiers &&
+        (s->candidateGrid || (pageDown && s->candidateTotal > pageSize_)) &&
+        (pageDown || pageUp || sym == FcitxKey_Left || sym == FcitxKey_Right)) {
+      if (s->inputSeq > s->applied) {
+        s->deferredKeys.push_back({e.rawKey(), false, e.time(), replayingForwarded_});
+        s->selectionPending = true;
+        e.filterAndAccept();
+        return;
+      }
+      s->candidateGrid = true;
+      const int loaded = candidateDisplayCount(s);
+      if (pageDown || pageUp) {
+        const int row = std::max(0, s->candidatePage + (pageDown ? 1 : -1));
+        const int start = row * pageSize_;
+        if (pageUp)
+          s->pendingCandidateRow = -1;
+        if (start < loaded) {
+          s->pendingCandidateRow = -1;
+          s->candidateCursor = std::min(loaded - 1, start + s->candidateCursor % pageSize_);
+          s->candidatePage = row;
+        } else if (start < s->candidateTotal) {
+          s->pendingCandidateRow = row;
+        }
+      } else {
+        const int first = s->candidatePage * pageSize_;
+        s->candidateCursor = std::clamp(s->candidateCursor +
+            (sym == FcitxKey_Right ? 1 : -1), first, std::min(first + pageSize_, loaded) - 1);
+      }
+      updateCandidates(ic, s);
+      ic->updateUserInterface(UserInterfaceComponent::InputPanel);
+      if (loaded - s->candidateCursor <= (candidateGridRows_ + 1) * pageSize_)
+        fetchMoreCandidates(ic, s);
+      e.filterAndAccept();
+      return;
+    }
+
     const Key navigationKey(sym, key.states());
     const bool horizontalNavigation = !s->vMode &&
         (navigationKey.check(FcitxKey_Left) || navigationKey.check(FcitxKey_Right));
@@ -5139,13 +5364,22 @@ public:
     if (composing && (pageDown || pageUp)) {
       if (list) {
         if (pageDown) {
-          if (list->hasNext())
+          if (list->hasNext()) {
             list->next();
-        } else if (list->hasPrev())
-          list->prev();
+          } else if (s->candidateTotal > list->totalSize()) {
+            s->pendingCandidateRow = list->currentPage() + 1;
+            fetchMoreCandidates(ic, s);
+          }
+        } else {
+          s->pendingCandidateRow = -1;
+          if (list->hasPrev())
+            list->prev();
+        }
         s->candidatePage = list->currentPage();
         s->candidateCursor = list->globalCursorIndex();
         ic->updateUserInterface(UserInterfaceComponent::InputPanel);
+        if (pageDown && list->totalSize() - s->candidateCursor <= 2 * pageSize_)
+          fetchMoreCandidates(ic, s);
       }
       e.filterAndAccept();
       return;
