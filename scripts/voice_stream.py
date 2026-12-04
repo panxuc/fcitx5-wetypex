@@ -935,7 +935,8 @@ class Service:
                 return {'ok': True}
             if op in ('start', 'transcribe'):
                 if self.shutdown:
-                    return {'ok': False, 'error': '语音服务正在退出，请稍后重试'}
+                    return {'ok': False, 'stopping': True,
+                            'error': '语音服务正在退出，请稍后重试'}
                 stamp = str(request.get('token', '')).split('-', 1)
                 pid = int(request.get('pid', 0))
                 if len(stamp) == 2 and stamp[0] == str(pid) and stamp[1].isdigit():
@@ -1096,8 +1097,7 @@ def serve():
                         service.clipboard_owner.wait()
 
 
-def connect(legacy_control=False, require_namespace=False):
-    deadline = time.monotonic() + 10
+def connect(deadline, legacy_control=False, require_namespace=False):
     launched = None
     while time.monotonic() < deadline:
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1211,31 +1211,38 @@ def main():
         request['token'] = options.args[0]
     if options.model and options.command == 'transcribe':
         request.update(provider='local', model=options.model)
-    try:
-        connection = connect(options.command in ('stop', 'finish', 'cancel', 'shutdown', 'quiesce'),
-                             options.command in ('start', 'transcribe'))
-    except (OSError, RuntimeError) as error:
-        if options.command == 'start' and request['session']:
-            atomic_json(STATE / 'voice-inbox.json', dict(request, version=time.monotonic_ns(),
-                                                        state='error', text='', error=str(error)))
-        raise
-    with connection:
-        connection.sendall((json.dumps(request) + '\n').encode())
-        stream = connection.makefile('rb')
-        for raw in stream:
-            event = json.loads(raw)
-            if options.command != 'transcribe' or not event.get('ok', True):
-                print(json.dumps(event, ensure_ascii=False))
-                return 0 if event.get('ok') else 1
-            if options.verbose:
-                print(json.dumps(event, ensure_ascii=False), file=sys.stderr)
-            if event.get('state') in ('final', 'error', 'cancelled'):
-                result = dict(event, ok=event['state'] == 'final')
-                if result.get('truncated'):
-                    print('已达到本地语音十分钟上限，文件只转写了前十分钟。', file=sys.stderr)
-                print(json.dumps(result, ensure_ascii=False))
-                return 0 if result['ok'] else 1
-    return 1
+    legacy_control = options.command in ('stop', 'finish', 'cancel', 'shutdown', 'quiesce')
+    starts_audio = options.command in ('start', 'transcribe')
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            connection = connect(deadline, legacy_control, starts_audio)
+        except (OSError, RuntimeError) as error:
+            if options.command == 'start' and request['session']:
+                atomic_json(STATE / 'voice-inbox.json', dict(request, version=time.monotonic_ns(),
+                                                            state='error', text='', error=str(error)))
+            raise
+        with connection, connection.makefile('rb') as stream:
+            connection.sendall((json.dumps(request) + '\n').encode())
+            for raw in stream:
+                event = json.loads(raw)
+                # This reply is sent before the daemon accepts an audio job.
+                if starts_audio and event.get('stopping') and time.monotonic() < deadline:
+                    break
+                if options.command != 'transcribe' or not event.get('ok', True):
+                    print(json.dumps(event, ensure_ascii=False))
+                    return 0 if event.get('ok') else 1
+                if options.verbose:
+                    print(json.dumps(event, ensure_ascii=False), file=sys.stderr)
+                if event.get('state') in ('final', 'error', 'cancelled'):
+                    result = dict(event, ok=event['state'] == 'final')
+                    if result.get('truncated'):
+                        print('已达到本地语音十分钟上限，文件只转写了前十分钟。', file=sys.stderr)
+                    print(json.dumps(result, ensure_ascii=False))
+                    return 0 if result['ok'] else 1
+            else:
+                return 1
+        time.sleep(.05)
 
 
 if __name__ == '__main__':

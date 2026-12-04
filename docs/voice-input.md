@@ -182,4 +182,4 @@ fcitx5-wetypex-voice transcribe /path/to/recording.wav
 
 会话以输入上下文、epoch 和唯一 token 关联。取消、快速松键、控制进程退出或宿主故障都会结束采集，旧会话的中间结果和最终结果被丢弃。
 
-升级适配层后，可执行 `fcitx5-wetypex-voice shutdown` 结束旧控制服务，下次启动语音时会运行新版本。原版运行时切换会先让语音会话结束，见[运行时更新、回退与清理](runtime-updates.md)。
+升级适配层后，可执行 `fcitx5-wetypex-voice shutdown` 结束旧控制服务。紧接着启动录音或文件转写时，客户端会等旧服务释放资源，再连接新服务。原版运行时切换会先让语音会话结束，见[运行时更新、回退与清理](runtime-updates.md)。
