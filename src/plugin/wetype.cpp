@@ -7,7 +7,11 @@
 #include <cerrno>
 #include <cctype>
 #include <clipboard_public.h>
+#ifdef WETYPE_HAVE_KIMPANEL_DBUS
 #include <dbus_public.h>
+#include <fcitx-utils/dbus/objectvtable.h>
+#include <fcitx-utils/dbus/servicewatcher.h>
+#endif
 #include <csignal>
 #include <cstddef>
 #include <cstdlib>
@@ -15,8 +19,6 @@
 #include <ctime>
 #include <cwchar>
 #include <fcitx-utils/capabilityflags.h>
-#include <fcitx-utils/dbus/objectvtable.h>
-#include <fcitx-utils/dbus/servicewatcher.h>
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysym.h>
@@ -248,13 +250,14 @@ enum class VMenu { None, Main, Clipboard, Hotwords, SymbolGroups, Symbols };
 // Private layout extension negotiated through the panel's session bus name.
 constexpr uint32_t kCandidateGridLayout = 0x40000000;
 constexpr uint32_t kCandidateGridFrameMask = 0x03ffffff;
-constexpr char kCandidateGridService[] = "org.fcitx.WeTypeX.CandidateGrid";
-constexpr char kCandidateGridPanelPath[] = "/org/kde/impanel/candidate_grid";
-
 static size_t candidateArraySize(json_object *array) {
   return array && json_object_is_type(array, json_type_array)
              ? json_object_array_length(array) : 0;
 }
+#ifdef WETYPE_HAVE_KIMPANEL_DBUS
+constexpr char kCandidateGridService[] = "org.fcitx.WeTypeX.CandidateGrid";
+constexpr char kCandidateGridPanelPath[] = "/org/kde/impanel/candidate_grid";
+
 class CandidateGridSelection : public dbus::ObjectVTable<CandidateGridSelection> {
   Instance *instance_;
 
@@ -275,6 +278,7 @@ public:
 
   FCITX_OBJECT_VTABLE_METHOD(select, "Select", "ii", "");
 };
+#endif
 
 struct State : InputContextProperty {
   uint64_t id, epoch = 1, seq = 0, applied = 0, revision = 0, inputSeq = 0;
@@ -513,10 +517,12 @@ class WeType : public InputMethodEngineV2 {
   std::string inbound_, outbound_;
   int candidateGridRows_ = 1;
   uint32_t candidateGridFrame_ = uint32_t(now(CLOCK_MONOTONIC)) & kCandidateGridFrameMask;
+#ifdef WETYPE_HAVE_KIMPANEL_DBUS
   std::unique_ptr<CandidateGridSelection> candidateGridSelection_;
   std::unique_ptr<dbus::ServiceWatcher> candidatePanelWatcher_;
   std::unique_ptr<dbus::ServiceWatcherEntry> candidatePanelWatch_;
   std::unique_ptr<dbus::Slot> candidateRowsSignal_, candidateRowsRequest_;
+#endif
   bool voiceRecording_ = false, voiceHold_ = false, voicePending_ = false;
   uint64_t voiceSession_ = 0, voiceEpoch_ = 0;
   uint64_t voiceStatusUntil_ = 0;
@@ -3487,6 +3493,8 @@ class WeType : public InputMethodEngineV2 {
     wire::put(json.get(), "epoch", int64_t(s->epoch));
     wire::put(json.get(), "op", std::string(op));
     wire::put(json.get(), "candidate_updates", true);
+    if (canExpandCandidates(ic, s))
+      wire::put(json.get(), "extended_candidates", true);
     wire::put(json.get(), "key", key);
     wire::put(json.get(), "index", int64_t(index));
     wire::put(json.get(), "revision", revision);
@@ -3699,15 +3707,16 @@ class WeType : public InputMethodEngineV2 {
     auto *incoming = wire::get(j.get(), "candidates");
     auto *flags = wire::get(j.get(), "cloud");
     const auto loaded = candidateArraySize(s->candidates.get());
+    const bool mayExpand = canExpandCandidates(ic, s);
     if (seq >= s->candidateFetch)
       s->candidateFetch = 0;
-    if (revision != s->revision)
+    if (!mayExpand || revision != s->revision)
       s->pendingCandidateRow = -1;
-    if (!offset && (revision != s->revision || !s->candidates ||
+    if (!offset && (!mayExpand || revision != s->revision || !s->candidates ||
                     candidateArraySize(incoming) >= loaded)) {
       s->candidates.reset(json_object_get(incoming));
       s->cloudFlags.reset(json_object_get(flags));
-    } else if (offset == loaded && revision == s->revision &&
+    } else if (mayExpand && offset == loaded && revision == s->revision &&
                s->candidates && s->cloudFlags &&
                candidateArraySize(incoming) == candidateArraySize(flags)) {
       for (size_t i = 0; i < candidateArraySize(incoming); ++i) {
@@ -3718,10 +3727,10 @@ class WeType : public InputMethodEngineV2 {
       }
     }
     s->revision = revision;
-    s->candidateTotal = std::min<int64_t>(
+    s->candidateTotal = std::clamp<int64_t>(
         wire::number(j.get(), "candidate_total",
                      int64_t(candidateArraySize(s->candidates.get()))),
-        INT_MAX);
+        0, INT_MAX);
     if (s->pendingCandidateRow >= 0) {
       const int target = s->pendingCandidateRow * pageSize_;
       if (target < candidateDisplayCount(s)) {
@@ -3741,8 +3750,9 @@ class WeType : public InputMethodEngineV2 {
     replayDeferredKeys(ic, std::move(deferred));
   }
 
-  bool canExpandCandidates(InputContext *ic) const {
-    return candidateGridRows_ > 1 &&
+  bool canExpandCandidates(InputContext *ic, const State *s) const {
+    return candidateGridRows_ > 1 && !s->vMode && s->vMenu == VMenu::None &&
+           *config_.input->mode != wetype_config::InputMode::Wubi &&
            instance_->userInterfaceManager().currentUI() == "kimpanel" &&
            !ic->capabilityFlags().test(CapabilityFlag::ClientSideInputPanel) &&
            !ic->inputPanel().customInputPanelCallback() &&
@@ -3751,7 +3761,7 @@ class WeType : public InputMethodEngineV2 {
 
   void fetchMoreCandidates(InputContext *ic, State *s) {
     const auto loaded = candidateArraySize(s->candidates.get());
-    if (loaded && loaded < size_t(s->candidateTotal) &&
+    if (canExpandCandidates(ic, s) && loaded && loaded < size_t(s->candidateTotal) &&
         !s->candidateFetch && !s->selectionPending && s->inputSeq <= s->applied &&
         send(ic, "poll", "", int(loaded), s->revision))
       s->candidateFetch = s->seq;
@@ -3769,11 +3779,13 @@ class WeType : public InputMethodEngineV2 {
     auto list = std::make_unique<CommonCandidateList>();
     auto *candidates = s->candidates.get();
     s->candidateGrid = s->candidateGrid && candidateArraySize(candidates) &&
-                       canExpandCandidates(ic);
-    const int loaded = candidateDisplayCount(s);
-    s->candidateCursor = std::clamp(s->candidateCursor, 0, std::max(0, loaded - 1));
-    if (s->candidateGrid)
+                       canExpandCandidates(ic, s);
+    const int loaded = s->candidateGrid ? candidateDisplayCount(s)
+                                        : int(std::min(size_t(50), candidateArraySize(candidates)));
+    if (s->candidateGrid) {
+      s->candidateCursor = std::clamp(s->candidateCursor, 0, std::max(0, loaded - 1));
       s->candidatePage = s->candidateCursor / pageSize_;
+    }
     const int totalRows = loaded ? (loaded - 1) / pageSize_ + 1 : 0;
     const int firstRow = std::clamp(s->candidatePage - candidateGridRows_ + 1,
                                     0, std::max(0, totalRows - candidateGridRows_));
@@ -3855,6 +3867,7 @@ public:
           return new State(++nextId_, ic);
         }) {
     reloadSettings();
+#ifdef WETYPE_HAVE_KIMPANEL_DBUS
     if (auto *addon = instance_->addonManager().addon("dbus", true)) {
       if (auto *bus = addon->call<IDBusModule::bus>()) {
         candidateGridSelection_ = std::make_unique<CandidateGridSelection>(instance_);
@@ -3886,6 +3899,7 @@ public:
         }
       }
     }
+#endif
     instance_->inputContextManager().registerProperty("wetypexState",
                                                       &factory_);
     settingsAction_.setShortText("WeTypeX 设置");
@@ -4348,10 +4362,18 @@ public:
     if (s->selectionPending || !s->active || !ic->hasFocus() ||
         ic->capabilityFlags().test(CapabilityFlag::Password))
       return;
-    if (revision >= 0 &&
-        (uint64_t(revision) != s->revision ||
-         index >= candidateArraySize(s->candidates.get())))
-      return;
+    if (revision >= 0) {
+      if (s->candidateGrid) {
+        if (uint64_t(revision) != s->revision ||
+            index >= candidateArraySize(s->candidates.get()))
+          return;
+      } else {
+        auto *list = dynamic_cast<CommonCandidateList *>(
+            ic->inputPanel().candidateList().get());
+        if (!list || index >= unsigned(list->totalSize()))
+          return;
+      }
+    }
     if (revision < 0 && s->preedit.empty())
       return;
     if (!send(ic, "select", "", index, revision))
@@ -5244,9 +5266,7 @@ public:
       return;
     }
 
-    const bool gridEligible = composing && !s->vMode && s->vMenu == VMenu::None &&
-        *config_.input->mode != wetype_config::InputMode::Wubi &&
-        canExpandCandidates(ic);
+    const bool gridEligible = composing && canExpandCandidates(ic, s);
     if (s->candidateGrid && (!gridEligible || (!commandModifiers && sym == FcitxKey_Escape))) {
       s->candidateGrid = false;
       s->pendingCandidateRow = -1;
@@ -5364,22 +5384,13 @@ public:
     if (composing && (pageDown || pageUp)) {
       if (list) {
         if (pageDown) {
-          if (list->hasNext()) {
+          if (list->hasNext())
             list->next();
-          } else if (s->candidateTotal > list->totalSize()) {
-            s->pendingCandidateRow = list->currentPage() + 1;
-            fetchMoreCandidates(ic, s);
-          }
-        } else {
-          s->pendingCandidateRow = -1;
-          if (list->hasPrev())
-            list->prev();
-        }
+        } else if (list->hasPrev())
+          list->prev();
         s->candidatePage = list->currentPage();
         s->candidateCursor = list->globalCursorIndex();
         ic->updateUserInterface(UserInterfaceComponent::InputPanel);
-        if (pageDown && list->totalSize() - s->candidateCursor <= 2 * pageSize_)
-          fetchMoreCandidates(ic, s);
       }
       e.filterAndAccept();
       return;

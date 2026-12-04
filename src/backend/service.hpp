@@ -103,6 +103,7 @@ struct ServiceSession {
   unsigned pending = 0;
   bool vMode = false, preserveCommitSpacing = false;
   bool wechatEmoji = false;
+  bool extendedCandidates = false;
   std::mutex mutex;
   std::vector<ServiceCandidate> candidates;
   struct PublishedCandidates {
@@ -155,15 +156,20 @@ static void configure_cloud_session(unsigned char *config) {
   *(uint32_t *)(config + 0x50) = 3; // cloud.process_input.return_cnt
   *(uint32_t *)(config + 0x54) = 1; // cloud.process_input.predict_next_n
 }
+constexpr size_t kLegacyCandidateLimit = 50;
+
 static void read_service_candidates(void *iterator,
                                     std::vector<ServiceCandidate> &output,
-                                    bool wechat, bool calendarFirst) {
+                                    bool wechat, bool calendarFirst,
+                                    bool extendedCandidates) {
   // A service process keeps one original runtime for its entire lifetime.
   // Resolve this hot C API once rather than looking up its symbol per rank.
   static const auto next =
       reinterpret_cast<bool (*)(void *, void *)>(syms.at("_wxime_candidate_next"));
   output.clear();
-  while (iterator) {
+  for (size_t rank = 0; iterator &&
+       (extendedCandidates || (rank < kLegacyCandidateLimit &&
+                               output.size() < kLegacyCandidateLimit)); ++rank) {
     alignas(16) unsigned char c[512]{};
     if (!next(iterator, c))
       break;
@@ -178,7 +184,8 @@ static void read_service_candidates(void *iterator,
       _exit(89);
     ServiceCandidate candidate;
     candidate.text.assign(text, len);
-    if (candidate.text.empty() || service_emoticons().hidden(candidate.text, wechat))
+    if ((extendedCandidates && candidate.text.empty()) ||
+        service_emoticons().hidden(candidate.text, wechat))
       continue;
     candidate.engineText = candidate.text;
     if (wechat)
@@ -207,7 +214,8 @@ static void read_service_candidates(void *iterator,
       uint32_t type = 0, length = 0;
       const char *value = nullptr;
       memcpy(&type, node, sizeof(type));
-      if (type == 9) {
+      if (type == 9 &&
+          (extendedCandidates || output.size() < (calendarFirst ? 50U : 49U))) {
         memcpy(&value, node + 16, sizeof(value));
         memcpy(&length, node + 24, sizeof(length));
         if (length > 65536 || (!value && length))
@@ -256,7 +264,8 @@ static void service_listener(uint64_t, int32_t *types, void **payloads,
       // cloud iterator +16, version +24 (macOS 2.2.3.657).
       auto it = *(void **)payloads[i];
       auto cloud = *((void **)payloads[i] + 2);
-      read_service_candidates(it, s.candidates, s.wechatEmoji, s.vMode);
+      read_service_candidates(it, s.candidates, s.wechatEmoji, s.vMode,
+                              s.extendedCandidates);
       ++s.revision;
       if (it)
         ((void (*)(void *))syms.at("_wxime_delete_candidate_iterator"))(it);
@@ -268,7 +277,8 @@ static void service_listener(uint64_t, int32_t *types, void **payloads,
       // The iterator is the engine's fully merged list; cloud entries are
       // identified by their struct marker in read_service_candidates.
       auto it = *(void **)payloads[i];
-      read_service_candidates(it, s.candidates, s.wechatEmoji, s.vMode);
+      read_service_candidates(it, s.candidates, s.wechatEmoji, s.vMode,
+                              s.extendedCandidates);
       ++s.revision;
       if (it)
         ((void (*)(void *))syms.at("_wxime_delete_candidate_iterator"))(it);
@@ -468,14 +478,17 @@ static void service_snapshot(ServiceSession &s, json_object *response,
   }
   // The native iterator belongs to the callback. Retain its snapshot, but
   // send only a small window over the wire; a batch is not the end of input.
-  candidateOffset = std::min(candidateOffset, s.candidates.size());
+  candidateOffset = s.extendedCandidates
+                        ? std::min(candidateOffset, s.candidates.size()) : 0;
   auto *array = json_object_new_array();
   auto *cloud = json_object_new_array();
   size_t next = candidateOffset;
   size_t bytes = 0;
-  while (next < s.candidates.size() && next - candidateOffset < 50) {
+  while (next < s.candidates.size() &&
+         next - candidateOffset < kLegacyCandidateLimit) {
     const auto &candidate = s.candidates[next];
-    if (next != candidateOffset && bytes + candidate.text.size() > 65536)
+    if (s.extendedCandidates && next != candidateOffset &&
+        bytes + candidate.text.size() > 65536)
       break;
     bytes += candidate.text.size();
     json_object_array_add(array, json_object_new_string_len(
@@ -485,8 +498,10 @@ static void service_snapshot(ServiceSession &s, json_object *response,
   }
   json_object_object_add(response, "candidates", array);
   json_object_object_add(response, "cloud", cloud);
-  wire::put(response, "candidate_offset", int64_t(candidateOffset));
-  wire::put(response, "candidate_total", int64_t(s.candidates.size()));
+  if (s.extendedCandidates) {
+    wire::put(response, "candidate_offset", int64_t(candidateOffset));
+    wire::put(response, "candidate_total", int64_t(s.candidates.size()));
+  }
   array = json_object_new_array();
   // A native operation may emit a selected word and its punctuation
   // separately. They form one insertion: some Wayland clients only retain
@@ -755,6 +770,10 @@ static void service_loop() {
       s.sequence = seq;
       s.epoch = epoch;
       s.predicting = op == "predict";
+      {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.extendedCandidates = wire::number(request.get(), "extended_candidates", 0);
+      }
       if (op == "select" && wire::number(request.get(), "revision", -1) < 0 &&
           wire::number(request.get(), "index") == 0) {
         std::lock_guard<std::mutex> lock(s.mutex);
