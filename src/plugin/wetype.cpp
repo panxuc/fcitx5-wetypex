@@ -247,9 +247,14 @@ struct DeferredKey {
   bool applicationForwarded = false;
 };
 enum class VMenu { None, Main, Clipboard, Hotwords, SymbolGroups, Symbols };
+constexpr std::pair<const char *, const char *> kVTools[] = {
+    {"计算", "calculator"}, {"剪贴板", "clipboard"},
+    {"常用语", "hotwords"}, {"符号", "symbols"},
+};
 // Private layout extension negotiated through the panel's session bus name.
 constexpr uint32_t kCandidateGridLayout = 0x40000000;
-constexpr uint32_t kCandidateGridFrameMask = 0x03ffffff;
+constexpr uint32_t kCandidateActionsLayout = 0x20000000;
+constexpr uint32_t kCandidateGridFrameMask = 0x01ffffff;
 static size_t candidateArraySize(json_object *array) {
   return array && json_object_is_type(array, json_type_array)
              ? json_object_array_length(array) : 0;
@@ -260,6 +265,19 @@ constexpr char kCandidateGridPanelPath[] = "/org/kde/impanel/candidate_grid";
 
 class CandidateGridSelection : public dbus::ObjectVTable<CandidateGridSelection> {
   Instance *instance_;
+
+  InputContext *contextForLayout(int32_t layout) const {
+    InputContext *match = nullptr;
+    instance_->inputContextManager().foreachFocused([&](InputContext *ic) {
+      const auto list = ic->inputPanel().candidateList();
+      if (list && int32_t(list->layoutHint()) == layout) {
+        match = ic;
+        return false;
+      }
+      return true;
+    });
+    return match;
+  }
 
 public:
   explicit CandidateGridSelection(Instance *instance) : instance_(instance) {}
@@ -276,7 +294,10 @@ public:
       list->candidate(slot).select(ic);
   }
 
+  std::vector<std::string> candidateActions(int32_t layout);
+
   FCITX_OBJECT_VTABLE_METHOD(select, "Select", "ii", "");
+  FCITX_OBJECT_VTABLE_METHOD(candidateActions, "GetCandidateActions", "i", "as");
 };
 #endif
 
@@ -453,14 +474,85 @@ class VMenuWord : public CandidateWord {
   WeType *engine_;
   size_t index_;
   uint64_t generation_, epoch_, session_;
+  const char *action_;
 
 public:
   VMenuWord(WeType *engine, std::string text, size_t index, uint64_t generation,
-            uint64_t epoch, uint64_t session)
+            uint64_t epoch, uint64_t session, const char *action)
       : CandidateWord(Text(text)), engine_(engine), index_(index),
-        generation_(generation), epoch_(epoch), session_(session) {}
+        generation_(generation), epoch_(epoch), session_(session), action_(action) {}
   void select(InputContext *ic) const override;
+  const char *action() const { return action_; }
 };
+class VToolWord : public CandidateWord {
+  WeType *engine_;
+  const char *action_;
+  uint64_t revision_, epoch_, session_;
+
+public:
+  VToolWord(WeType *engine, std::string text, const char *action,
+            uint64_t revision, uint64_t epoch, uint64_t session)
+      : CandidateWord(Text(text)), engine_(engine), action_(action),
+        revision_(revision), epoch_(epoch), session_(session) {}
+  void select(InputContext *ic) const override;
+  const char *action() const { return action_; }
+};
+
+class VToolCandidateList : public CommonCandidateList {
+  uint32_t frame_;
+
+  const char *actionAt(int slot) const {
+    const auto &word = candidate(slot);
+    if (const auto *tool = dynamic_cast<const VToolWord *>(&word))
+      return tool->action();
+    if (const auto *menu = dynamic_cast<const VMenuWord *>(&word))
+      return menu->action();
+    return nullptr;
+  }
+
+public:
+  explicit VToolCandidateList(uint32_t frame) : frame_(frame) {}
+
+  CandidateLayoutHint layoutHint() const override {
+    const auto base = uint32_t(CommonCandidateList::layoutHint());
+    for (int slot = 0; slot < size(); ++slot) {
+      if (!actionAt(slot))
+        continue;
+      // The grid already carries its frame. A flat list also identifies its
+      // page because Fcitx can change pages in place, including by mouse.
+      const auto frame = base & kCandidateGridLayout
+          ? 0u : ((frame_ & (kCandidateGridFrameMask >> 5)) << 9) |
+                       (uint32_t(currentPage()) << 4);
+      return static_cast<CandidateLayoutHint>(base | kCandidateActionsLayout | frame);
+    }
+    return static_cast<CandidateLayoutHint>(base);
+  }
+
+  std::vector<std::string> actions() const {
+    std::vector<std::string> result;
+    result.reserve(size());
+    for (int slot = 0; slot < size(); ++slot) {
+      const auto *action = actionAt(slot);
+      result.emplace_back(action ? action : "");
+    }
+    return result;
+  }
+};
+
+#ifdef WETYPE_HAVE_KIMPANEL_DBUS
+std::vector<std::string> CandidateGridSelection::candidateActions(int32_t layout) {
+  if (!(uint32_t(layout) & kCandidateActionsLayout) ||
+      instance_->userInterfaceManager().currentUI() != "kimpanel")
+    return {};
+  if (auto *ic = contextForLayout(layout)) {
+    const auto list = ic->inputPanel().candidateList();
+    if (const auto *tools = dynamic_cast<const VToolCandidateList *>(list.get()))
+      return tools->actions();
+  }
+  return {};
+}
+#endif
+
 class WeType : public InputMethodEngineV2 {
   friend class VMenuWord;
   Instance *instance_;
@@ -516,12 +608,14 @@ class WeType : public InputMethodEngineV2 {
   bool vModeFallbackPending_ = false;
   std::string inbound_, outbound_;
   int candidateGridRows_ = 1;
+  bool candidateActionsSupported_ = false;
   uint32_t candidateGridFrame_ = uint32_t(now(CLOCK_MONOTONIC)) & kCandidateGridFrameMask;
 #ifdef WETYPE_HAVE_KIMPANEL_DBUS
   std::unique_ptr<CandidateGridSelection> candidateGridSelection_;
   std::unique_ptr<dbus::ServiceWatcher> candidatePanelWatcher_;
   std::unique_ptr<dbus::ServiceWatcherEntry> candidatePanelWatch_;
-  std::unique_ptr<dbus::Slot> candidateRowsSignal_, candidateRowsRequest_;
+  std::unique_ptr<dbus::Slot> candidateRowsSignal_, candidateRowsRequest_,
+      candidateActionsRequest_;
 #endif
   bool voiceRecording_ = false, voiceHold_ = false, voicePending_ = false;
   uint64_t voiceSession_ = 0, voiceEpoch_ = 0;
@@ -2431,8 +2525,13 @@ class WeType : public InputMethodEngineV2 {
     // In a horizontal list several previews share the width of one row.
     return vertical_ ? 64 : std::clamp(160 / pageSize_, 18, 40);
   }
+  std::unique_ptr<CommonCandidateList> newCandidateList(InputContext *ic, bool hasTools) {
+    if (hasTools && candidateActionsSupported_ && usesDesktopKimpanel(ic))
+      return std::make_unique<VToolCandidateList>(++candidateGridFrame_);
+    return std::make_unique<CommonCandidateList>();
+  }
   void updateVMenu(InputContext *ic, State *s) {
-    auto list = std::make_unique<CommonCandidateList>();
+    auto list = newCandidateList(ic, s->vMenu == VMenu::Main);
     list->setPageSize(pageSize_);
     list->setCursorPositionAfterPaging(CursorPositionAfterPaging::ResetToFirst);
     const bool nativeLabels = *config_.appearance->labelStyle ==
@@ -2449,7 +2548,8 @@ class WeType : public InputMethodEngineV2 {
       if (!nativeLabels && s->vMenu != VMenu::Main)
         display = std::to_string(i % pageSize_ + 1) + display;
       list->append<VMenuWord>(this, std::move(display), i, s->vMenuGeneration,
-                              s->epoch, s->id);
+                              s->epoch, s->id,
+                              s->vMenu == VMenu::Main ? kVTools[i].second : nullptr);
     }
     if (list->totalSize()) {
       s->candidateCursor = std::clamp(s->candidateCursor, 0, list->totalSize() - 1);
@@ -2461,10 +2561,7 @@ class WeType : public InputMethodEngineV2 {
   }
   void mainVMenu(InputContext *ic) {
     nativeVMenu(ic, VMenu::Main, "快捷工具（数字计算，空格选择）",
-                {{"计算", "calculator"},
-                 {"剪贴板", "clipboard"},
-                 {"常用语", "hotwords"},
-                 {"符号", "symbols"}});
+                {std::begin(kVTools), std::end(kVTools)});
   }
   void symbolVMenu(InputContext *ic, int groupIndex = -1) {
     auto json = menuFile(WETYPE_SYMBOLS);
@@ -2515,30 +2612,7 @@ class WeType : public InputMethodEngineV2 {
       return;
     const auto value = s->vMenuEntries[index].second;
     if (s->vMenu == VMenu::Main) {
-      if (value == "calculator") {
-        stopVModeWindow();
-        s->vCalculator = true;
-        ic->inputPanel().reset();
-        panel(ic, s);
-      } else if (value == "clipboard") {
-        auto json = menuFile(stateDirectory() / "clipboard-history.json");
-        std::vector<std::pair<std::string, std::string>> entries;
-        if (json && json_object_is_type(json.get(), json_type_array))
-          for (size_t i = 0; i < json_object_array_length(json.get()); ++i) {
-            auto *item = json_object_array_get_idx(json.get(), i);
-            if (json_object_is_type(item, json_type_string)) {
-              std::string text = json_object_get_string(item);
-              if (!text.empty() && text.size() <= 16384)
-                entries.emplace_back(text, text);
-            }
-          }
-        nativeVMenu(ic, VMenu::Clipboard, "剪贴板（退格返回）",
-                    std::move(entries));
-      } else if (value == "hotwords") {
-        nativeVMenu(ic, VMenu::Hotwords, "常用语（退格返回）", {});
-        send(ic, "hotword_list");
-      } else if (value == "symbols")
-        symbolVMenu(ic);
+      openVTool(ic, value);
     } else if (s->vMenu == VMenu::SymbolGroups) {
       symbolVMenu(ic, int(index));
     } else if (!value.empty() && value.size() <= 65536) {
@@ -2547,6 +2621,35 @@ class WeType : public InputMethodEngineV2 {
       ic->commitString(value);
       spacingBypass_ = false;
     }
+  }
+  void openVTool(InputContext *ic, std::string_view value) {
+    auto *s = state(ic);
+    s->vCalculator = false;
+    if (value == "calculator") {
+      stopVModeWindow();
+      clearVMenu(s);
+      s->vCalculator = true;
+      ic->inputPanel().reset();
+      panel(ic, s);
+    } else if (value == "clipboard") {
+      auto json = menuFile(stateDirectory() / "clipboard-history.json");
+      std::vector<std::pair<std::string, std::string>> entries;
+      if (json && json_object_is_type(json.get(), json_type_array))
+        for (size_t i = 0; i < json_object_array_length(json.get()); ++i) {
+          auto *item = json_object_array_get_idx(json.get(), i);
+          if (json_object_is_type(item, json_type_string)) {
+            std::string text = json_object_get_string(item);
+            if (!text.empty() && text.size() <= 16384)
+              entries.emplace_back(text, text);
+          }
+        }
+      nativeVMenu(ic, VMenu::Clipboard, "剪贴板（退格返回）",
+                  std::move(entries));
+    } else if (value == "hotwords") {
+      nativeVMenu(ic, VMenu::Hotwords, "常用语（退格返回）", {});
+      send(ic, "hotword_list");
+    } else if (value == "symbols")
+      symbolVMenu(ic);
   }
   void stopVModeWindow(const char *reason = "toolbar closed") {
     if (vModeSession_) {
@@ -2578,6 +2681,8 @@ class WeType : public InputMethodEngineV2 {
     auto *s = state(ic);
     if (vModeSession_ == s->id)
       stopVModeWindow(reason);
+    if (s->vMenu != VMenu::None)
+      clearVMenu(s);
     ++s->epoch;
     send(ic, "reset");
     s->vMode = false;
@@ -2645,6 +2750,14 @@ class WeType : public InputMethodEngineV2 {
     log << "V toolbar start: rect=" << rect.left() << ',' << rect.bottom()
         << " relative=" << relative << " scale=" << scale << '\n';
     return true;
+  }
+  bool doubleVTools(const State *s) const {
+    return *config_.shortcuts->vMode &&
+           *config_.input->mode == wetype_config::InputMode::DoublePinyin &&
+           !s->vMode && s->preedit == "v" && s->cursor == 1;
+  }
+  int vToolCount(const State *s) const {
+    return doubleVTools(s) ? int(std::size(kVTools)) : 0;
   }
   bool bareVEnabled() const {
     return *config_.shortcuts->vMode &&
@@ -3532,7 +3645,7 @@ class WeType : public InputMethodEngineV2 {
     wire::put(json.get(), "symbol_emoji", bool(*inputConfig.symbolEmoji));
     wire::put(json.get(), "v_mode",
               bool(*config_.shortcuts->vMode) &&
-                  *config_.input->mode == wetype_config::InputMode::Pinyin);
+                  *inputConfig.mode != wetype_config::InputMode::Wubi);
     wire::put(json.get(), "fuzzy_nl", bool(*inputConfig.fuzzyNl));
     wire::put(json.get(), "fuzzy_rl", bool(*inputConfig.fuzzyRl));
     wire::put(json.get(), "fuzzy_hf", bool(*inputConfig.fuzzyHf));
@@ -3730,14 +3843,14 @@ class WeType : public InputMethodEngineV2 {
     s->candidateTotal = std::clamp<int64_t>(
         wire::number(j.get(), "candidate_total",
                      int64_t(candidateArraySize(s->candidates.get()))),
-        0, INT_MAX);
+        0, INT_MAX - int(std::size(kVTools)));
     if (s->pendingCandidateRow >= 0) {
       const int target = s->pendingCandidateRow * pageSize_;
       if (target < candidateDisplayCount(s)) {
         s->candidateCursor = target;
         s->candidatePage = s->pendingCandidateRow;
         s->pendingCandidateRow = -1;
-      } else if (target >= s->candidateTotal) {
+      } else if (target >= s->candidateTotal + vToolCount(s)) {
         s->pendingCandidateRow = -1;
       }
     }
@@ -3750,13 +3863,16 @@ class WeType : public InputMethodEngineV2 {
     replayDeferredKeys(ic, std::move(deferred));
   }
 
-  bool canExpandCandidates(InputContext *ic, const State *s) const {
-    return candidateGridRows_ > 1 && !s->vMode && s->vMenu == VMenu::None &&
-           *config_.input->mode != wetype_config::InputMode::Wubi &&
-           instance_->userInterfaceManager().currentUI() == "kimpanel" &&
+  bool usesDesktopKimpanel(InputContext *ic) const {
+    return instance_->userInterfaceManager().currentUI() == "kimpanel" &&
            !ic->capabilityFlags().test(CapabilityFlag::ClientSideInputPanel) &&
            !ic->inputPanel().customInputPanelCallback() &&
            !ic->inputPanel().customVirtualKeyboardCallback();
+  }
+
+  bool canExpandCandidates(InputContext *ic, const State *s) const {
+    return candidateGridRows_ > 1 && !s->vMode && s->vMenu == VMenu::None &&
+           *config_.input->mode != wetype_config::InputMode::Wubi && usesDesktopKimpanel(ic);
   }
 
   void fetchMoreCandidates(InputContext *ic, State *s) {
@@ -3768,20 +3884,24 @@ class WeType : public InputMethodEngineV2 {
   }
 
   int candidateDisplayCount(const State *s) const {
-    const int loaded = int(candidateArraySize(s->candidates.get()));
+    const int loaded = int(candidateArraySize(s->candidates.get())) + vToolCount(s);
     // An incomplete row at a transport boundary will be completed by the
     // next batch. A short final row is shown only at the actual end.
-    return loaded >= pageSize_ && loaded < s->candidateTotal
+    return loaded >= pageSize_ && loaded < s->candidateTotal + vToolCount(s)
                ? loaded - loaded % pageSize_ : loaded;
   }
 
   void updateCandidates(InputContext *ic, State *s) {
-    auto list = std::make_unique<CommonCandidateList>();
     auto *candidates = s->candidates.get();
-    s->candidateGrid = s->candidateGrid && candidateArraySize(candidates) &&
+    const int nativeCount = int(std::min(size_t(INT_MAX - std::size(kVTools)),
+                                        candidateArraySize(candidates)));
+    const int tools = vToolCount(s);
+    auto list = newCandidateList(ic, tools > 0);
+    const int toolsStart = std::min(2, nativeCount);
+    s->candidateGrid = s->candidateGrid && (nativeCount || tools) &&
                        canExpandCandidates(ic, s);
     const int loaded = s->candidateGrid ? candidateDisplayCount(s)
-                                        : int(std::min(size_t(50), candidateArraySize(candidates)));
+                                        : std::min(50, nativeCount) + tools;
     if (s->candidateGrid) {
       s->candidateCursor = std::clamp(s->candidateCursor, 0, std::max(0, loaded - 1));
       s->candidatePage = s->candidateCursor / pageSize_;
@@ -3817,33 +3937,34 @@ class WeType : public InputMethodEngineV2 {
     auto *cloudFlags = s->cloudFlags.get();
     const bool wechat = wetype::WeChatEmoticons::isWeChat(ic->program());
     const int previewColumns = candidatePreviewColumns();
-    if ((!s->preedit.empty() || s->vMode) && candidates &&
-        json_object_is_type(candidates, json_type_array))
-      for (size_t i = s->candidateGridStart; i < size_t(end); ++i) {
-        auto *v = json_object_array_get_idx(candidates, i);
-        if (json_object_is_type(v, json_type_string) &&
-            json_object_get_string_len(v)) {
-          bool cloud = false;
-          if (cloudFlags && json_object_is_type(cloudFlags, json_type_array) &&
-              i < json_object_array_length(cloudFlags)) {
-            auto *flag = json_object_array_get_idx(cloudFlags, i);
-            cloud = json_object_is_type(flag, json_type_boolean) &&
-                    json_object_get_boolean(flag);
-          }
-          std::string display =
-              nativeLabels || s->candidateGrid ? std::string{}
-                           : std::to_string(list->totalSize() % pageSize_ + 1);
-          if (cloud)
-            display += "☁";
-          auto text = std::string_view(json_object_get_string(v),
-                                       json_object_get_string_len(v));
-          const auto *emoticon = wechat ? wechatEmoticons_.find(text) : nullptr;
-          if (emoticon && wechatFont_)
-            display += utf8::UCS4ToUTF8(emoticon->codepoint) + " ";
-          display += candidatePreview(text, previewColumns);
-          list->append<Word>(this, std::move(display), i, s->revision);
+    if (!s->preedit.empty() || s->vMode) {
+      for (int slot = s->candidateGridStart; slot < end; ++slot) {
+        std::string display =
+            nativeLabels || s->candidateGrid ? std::string{}
+                : std::to_string(list->totalSize() % pageSize_ + 1);
+        if (slot >= toolsStart && slot < toolsStart + tools) {
+          const auto &[name, action] = kVTools[slot - toolsStart];
+          display += name;
+          list->append<VToolWord>(this, std::move(display), action,
+                                  s->revision, s->epoch, s->id);
+          continue;
         }
+        const size_t i = slot < toolsStart ? slot : slot - tools;
+        auto *v = json_object_array_get_idx(candidates, i);
+        if (!json_object_is_type(v, json_type_string) || !json_object_get_string_len(v))
+          continue;
+        if (candidateArraySize(cloudFlags) > i &&
+            json_object_get_boolean(json_object_array_get_idx(cloudFlags, i)))
+          display += "☁";
+        auto text = std::string_view(json_object_get_string(v),
+                                     json_object_get_string_len(v));
+        const auto *emoticon = wechat ? wechatEmoticons_.find(text) : nullptr;
+        if (emoticon && wechatFont_)
+          display += utf8::UCS4ToUTF8(emoticon->codepoint) + " ";
+        display += candidatePreview(text, previewColumns);
+        list->append<Word>(this, std::move(display), i, s->revision);
       }
+    }
     if (list->totalSize() && s->candidateGrid) {
       list->setGlobalCursorIndex(s->candidateCursor - s->candidateGridStart);
       ic->inputPanel().setCandidateList(std::move(list));
@@ -3880,7 +4001,9 @@ public:
               [this, bus](const std::string &, const std::string &, const std::string &owner) {
                 candidateRowsSignal_.reset();
                 candidateRowsRequest_.reset();
+                candidateActionsRequest_.reset();
                 candidateGridRows_ = 1;
+                candidateActionsSupported_ = false;
                 if (owner.empty())
                   return;
                 auto receiveRows = [this](dbus::Message &message) {
@@ -3895,6 +4018,13 @@ public:
                 auto request = bus->createMethodCall(owner.c_str(), kCandidateGridPanelPath,
                                                      kCandidateGridService, "GetRows");
                 candidateRowsRequest_ = request.callAsync(1000000, receiveRows);
+                auto actions = bus->createMethodCall(owner.c_str(), kCandidateGridPanelPath,
+                                                     kCandidateGridService, "SupportsCandidateActions");
+                candidateActionsRequest_ = actions.callAsync(1000000, [this](dbus::Message &message) {
+                  bool supported = false;
+                  candidateActionsSupported_ = !message.isError() && (message >> supported) && supported;
+                  return true;
+                });
               });
         }
       }
@@ -4357,6 +4487,17 @@ public:
     commitText(ic, word);
     panel(ic, s);
   }
+  void selectDoubleVTool(InputContext *ic, const char *action, uint64_t revision,
+                         uint64_t epoch, uint64_t session) {
+    auto *s = state(ic);
+    if (!s->active || !ic->hasFocus() || s->selectionPending ||
+        s->inputSeq > s->applied || s->epoch != epoch || s->id != session ||
+        s->revision != revision || !doubleVTools(s) ||
+        ic->capabilityFlags().test(CapabilityFlag::Password))
+      return;
+    if (enterVMode(ic, s, "v", false))
+      openVTool(ic, action);
+  }
   void select(InputContext *ic, unsigned index, int64_t revision = -1) {
     auto *s = state(ic);
     if (s->selectionPending || !s->active || !ic->hasFocus() ||
@@ -4392,10 +4533,19 @@ public:
   bool commitCandidateEdge(InputContext *ic, State *s, bool last) {
     auto *candidates = s->candidates.get();
     if (!candidates || !json_object_is_type(candidates, json_type_array) ||
-        s->candidateCursor < 0 ||
-        size_t(s->candidateCursor) >= candidateArraySize(candidates))
+        s->candidateCursor < 0)
       return false;
-    auto *word = json_object_array_get_idx(candidates, s->candidateCursor);
+    int index = s->candidateCursor;
+    if (doubleVTools(s)) {
+      const int start = int(std::min(size_t(2), candidateArraySize(candidates)));
+      if (index >= start && index < start + vToolCount(s))
+        return false;
+      if (index >= start)
+        index -= vToolCount(s);
+    }
+    if (size_t(index) >= candidateArraySize(candidates))
+      return false;
+    auto *word = json_object_array_get_idx(candidates, index);
     if (!json_object_is_type(word, json_type_string))
       return false;
     const std::string text(json_object_get_string(word),
@@ -4430,6 +4580,13 @@ public:
     // before its candidates arrive. The backend resolves the queued index
     // after processing those letters.
     if (s->inputSeq > s->applied) {
+      if (doubleVTools(s) && currentKeyEvent_) {
+        const auto &event = *currentKeyEvent_;
+        s->deferredKeys.push_back({event.rawKey(), event.isRelease(), event.time(),
+                                  replayingForwarded_});
+        s->selectionPending = true;
+        return true;
+      }
       const unsigned index =
           pageIndex < 0 ? unsigned(s->candidateCursor)
                         : unsigned(s->candidatePage * pageSize_ + pageIndex);
@@ -4498,11 +4655,12 @@ public:
     if (std::exchange(s->capsLock, locked) != locked && s->english)
       ic->updateUserInterface(UserInterfaceComponent::StatusArea);
   }
-  void modeChanged(InputContext *ic, State *s, bool notify = true) {
+  void modeChanged(InputContext *ic, State *s, bool notify = true,
+                   const char *message = nullptr) {
     ic->updateUserInterface(UserInterfaceComponent::StatusArea);
     if (notify && s->active && ic->hasFocus() &&
         !ic->capabilityFlags().test(CapabilityFlag::Password))
-      showModeInfo(instance_, ic, modeDescription(s));
+      showModeInfo(instance_, ic, message ? message : modeDescription(s));
   }
   void switchLanguage(InputContext *ic, State *s) {
     flushNumericPreview(ic, s);
@@ -4535,7 +4693,7 @@ public:
     s->modifierCandidate = Key();
     ic->inputPanel().reset();
     panel(ic, s);
-    modeChanged(ic, s);
+    modeChanged(ic, s, true, s->english ? "英" : "中");
   }
   void keyEvent(const InputMethodEntry &, KeyEvent &e) override {
     auto key = e.key();
@@ -5267,7 +5425,9 @@ public:
     }
 
     const bool gridEligible = composing && canExpandCandidates(ic, s);
-    if (s->candidateGrid && (!gridEligible || (!commandModifiers && sym == FcitxKey_Escape))) {
+    const bool collapseGrid = !commandModifiers &&
+        (sym == FcitxKey_Escape || (pageUp && s->candidatePage == 0));
+    if (s->candidateGrid && (!gridEligible || collapseGrid)) {
       s->candidateGrid = false;
       s->pendingCandidateRow = -1;
       updateCandidates(ic, s);
@@ -5278,8 +5438,9 @@ public:
       }
       list = dynamic_cast<CommonCandidateList *>(ic->inputPanel().candidateList().get());
     }
+    const int gridTotal = s->candidateTotal + vToolCount(s);
     if (gridEligible && list && !commandModifiers &&
-        (s->candidateGrid || (pageDown && s->candidateTotal > pageSize_)) &&
+        (s->candidateGrid || (pageDown && gridTotal > pageSize_)) &&
         (pageDown || pageUp || sym == FcitxKey_Left || sym == FcitxKey_Right)) {
       if (s->inputSeq > s->applied) {
         s->deferredKeys.push_back({e.rawKey(), false, e.time(), replayingForwarded_});
@@ -5298,7 +5459,7 @@ public:
           s->pendingCandidateRow = -1;
           s->candidateCursor = std::min(loaded - 1, start + s->candidateCursor % pageSize_);
           s->candidatePage = row;
-        } else if (start < s->candidateTotal) {
+        } else if (start < gridTotal) {
           s->pendingCandidateRow = row;
         }
       } else {
@@ -5622,6 +5783,9 @@ void EnglishCompletionWord::select(InputContext *ic, bool trailingSpace) const {
 }
 void VMenuWord::select(InputContext *ic) const {
   engine_->selectVMenu(ic, index_, generation_, epoch_, session_);
+}
+void VToolWord::select(InputContext *ic) const {
+  engine_->selectDoubleVTool(ic, action_, revision_, epoch_, session_);
 }
 class Factory : public AddonFactory {
   AddonInstance *create(AddonManager *m) override {
