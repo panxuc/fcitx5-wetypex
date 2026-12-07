@@ -2194,8 +2194,6 @@ class WeType : public InputMethodEngineV2 {
       // as later typing waits behind a candidate selection. Do not discard
       // unfinished spelling when dictation starts.
       s->deferredKeys.push_back({event.rawKey(), event.isRelease(), event.time(), replayingForwarded_});
-      ic->inputPanel().setCandidateList(nullptr);
-      panel(ic, s);
       return true;
     }
     if (!fallback.empty())
@@ -2979,24 +2977,30 @@ class WeType : public InputMethodEngineV2 {
       updateEnglishCandidates(ic, s);
     const bool voice = voicePending_ && voiceSession_ == s->id &&
                        voiceEpoch_ == s->epoch;
-    const bool doublePinyin =
-        *config_.input->mode == wetype_config::InputMode::DoublePinyin;
-    const auto candidates = ic->inputPanel().candidateList();
-    if (s->preedit.empty() || (inlinePreedit && !doublePinyin) || voice || s->vMode ||
-        s->vMenu != VMenu::None) {
+    const bool localPreedit =
+        voice || englishPreedit || !s->numericPreview.empty() || s->vMode ||
+        s->vMenu != VMenu::None;
+    if (s->preedit.empty() || localPreedit) {
       s->initialPanelDeadline = 0;
       s->initialPanelShown = false;
-    } else if ((doublePinyin ||
-                (!s->initialPanelShown && (!candidates || !candidates->size()))) &&
-               s->inputSeq > s->applied && !failed_ &&
+    } else if (s->selectionPending && s->seq > s->applied && !failed_) {
+      // Preserve the current panel while a commit/selection reply is in
+      // flight. Stripping candidates before the reply arrives shrinks a
+      // candidate-preedit popup into a preedit-only box, causing Wayland
+      // compositors to reposition and flash it right before it closes.
+      s->initialPanelDeadline = 0;
+      return;
+    } else if (s->inputSeq > s->applied && !failed_ &&
                s->initialPanelInputSeq != s->inputSeq) {
       const auto time = now(CLOCK_MONOTONIC);
       if (!s->initialPanelDeadline) {
-        // Double-pinyin segmentation is supplied by the core. Preserve its
-        // previous frame until the reply, rather than flashing raw spelling
-        // between two segmented strings. Do not restart this deadline on
-        // each key: slow/startup paths still get feedback within one frame.
-        s->initialPanelDeadline = time + 16000;
+        // Authoritative display_preedit (English words without pinyin
+        // apostrophes such as "chat", double-pinyin segmentation, smart
+        // correction) and updated candidates come from the core. Preserve the
+        // previous frame until the reply rather than flashing a local fallback
+        // preedit paired with stale candidates. Do not restart this deadline
+        // on each key: slow/startup paths still get feedback promptly.
+        s->initialPanelDeadline = time + 32000;
         if (timer_) {
           timer_->setAccuracy(1000);
           timer_->setTime(std::min(timer_->time(), s->initialPanelDeadline));
@@ -3512,10 +3516,6 @@ class WeType : public InputMethodEngineV2 {
     if (operation == "select" || operation == "punctuation" ||
         operation == "raw" || operation == "reconfigure" || wubiMayCommit)
       s->selectionPending = true;
-    if (operation == "punctuation") {
-      ic->inputPanel().setCandidateList(nullptr);
-      ic->updateUserInterface(UserInterfaceComponent::InputPanel);
-    }
     activity_ = now(CLOCK_MONOTONIC);
     flush();
     return child_ > 0 && write_ >= 0;
@@ -4186,13 +4186,12 @@ public:
     s->selectionPending = true;
     s->vMode = false;
     s->vCalculator = false;
-    ic->inputPanel().setCandidateList(nullptr);
-    // Keep the current client preedit until the asynchronous select response
-    // commits the chosen text.  Clearing it here races React/contenteditable
-    // clients (notably Perplexity) and can overwrite the later commit.
-    // Hide the stale candidate list immediately; receive() will apply the
-    // response's empty preedit and refresh the panel.
-    panel(ic, s);
+    // Keep both client preedit and the candidate panel intact until the
+    // asynchronous select response commits the chosen text and refreshes the
+    // panel in one atomic update. Clearing client preedit early races
+    // React/contenteditable clients (notably Perplexity), while clearing only
+    // the candidate list leaves a preedit-only floating popup that jumps/flashes
+    // on Wayland compositors before disappearing.
   }
   bool commitCandidateEdge(InputContext *ic, State *s, bool last) {
     auto *candidates = s->candidates.get();
@@ -4251,11 +4250,8 @@ public:
     }
     // A composition with no candidates can still be committed as raw text.
     if (pageIndex < 0 && !s->preedit.empty()) {
-      if (send(ic, "raw")) {
+      if (send(ic, "raw"))
         s->selectionPending = true;
-        ic->inputPanel().setCandidateList(nullptr);
-        panel(ic, s);
-      }
       return true;
     }
     return false;
@@ -4317,7 +4313,6 @@ public:
     if (!s->preedit.empty() || s->inputSeq > s->applied) {
       if (send(ic, "raw")) {
         s->selectionPending = true;
-        ic->inputPanel().setCandidateList(nullptr);
       } else {
         if (!s->preedit.empty())
           ic->commitString(s->preedit);
@@ -4336,8 +4331,10 @@ public:
     s->english = !s->english;
     s->symbolAutoState = 0;
     s->modifierCandidate = Key();
-    ic->inputPanel().reset();
-    panel(ic, s);
+    if (!s->selectionPending) {
+      ic->inputPanel().reset();
+      panel(ic, s);
+    }
     modeChanged(ic, s);
   }
   void keyEvent(const InputMethodEntry &, KeyEvent &e) override {
@@ -5199,11 +5196,8 @@ public:
       // state before editing again or interpreting a candidate number.
       const bool backward = sym == FcitxKey_BackSpace;
       if ((backward || s->cursor < s->preedit.size()) &&
-          send(ic, backward ? "backspace" : "delete")) {
+          send(ic, backward ? "backspace" : "delete"))
         s->selectionPending = true;
-        ic->inputPanel().setCandidateList(nullptr);
-        panel(ic, s);
-      }
       e.filterAndAccept();
       return;
     }
@@ -5243,15 +5237,16 @@ public:
         e.filterAndAccept();
         return;
       }
-      send(ic, sym == FcitxKey_Escape ? "reset" : "raw");
+      const bool reset = sym == FcitxKey_Escape;
+      const bool sent = send(ic, reset ? "reset" : "raw");
       s->vMode = false;
-      if (sym == FcitxKey_Escape) {
+      if (reset || !sent) {
         s->preedit.clear();
         s->cursor = 0;
         clearDisplayState(s);
+        ic->inputPanel().setCandidateList(nullptr);
+        panel(ic, s);
       }
-      ic->inputPanel().setCandidateList(nullptr);
-      panel(ic, s);
       e.filterAndAccept();
       return;
     }
