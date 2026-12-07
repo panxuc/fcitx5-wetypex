@@ -1060,6 +1060,7 @@ class WeType : public InputMethodEngineV2 {
     input->rememberPunctuation.setValue(*before.input->rememberPunctuation);
     comparable.voice.mutableValue()->provider.setValue(*before.voice->provider);
     comparable.voice.mutableValue()->localModel.setValue(*before.voice->localModel);
+    comparable.voice.mutableValue()->showPanel.setValue(*before.voice->showPanel);
     return comparable == before;
   }
   void refreshPresentation() {
@@ -1776,6 +1777,7 @@ class WeType : public InputMethodEngineV2 {
     voice->smartPolish.setValue(boolSetting("voice_smart_polish", true));
     voice->copyToClipboard.setValue(
         boolSetting("voice_copy_to_clipboard", true));
+    voice->showPanel.setValue(boolSetting("voice_show_panel", true));
     auto stringSetting = [&](const char *name, const char *fallback) {
       auto value = wire::str(j.get(), name);
       return value.empty() ? std::string(fallback) : value;
@@ -1849,7 +1851,8 @@ class WeType : public InputMethodEngineV2 {
     for (const char *key : {"page_size", "vertical", "preedit_position",
                             "candidate_label_style", "candidate_size",
                             "theme_mode", "chinese_punctuation",
-                            "remember_punctuation", "voice_provider", "local_voice_model"})
+                            "remember_punctuation", "voice_provider",
+                            "local_voice_model", "voice_show_panel"})
       if (j && json_object_is_type(j.get(), json_type_object))
         json_object_object_del(j.get(), key);
     engineSettings_ = std::move(j);
@@ -1950,6 +1953,7 @@ class WeType : public InputMethodEngineV2 {
     wire::put(json.get(), "voice_smart_polish", bool(*voice.smartPolish));
     wire::put(json.get(), "voice_copy_to_clipboard",
               bool(*voice.copyToClipboard));
+    wire::put(json.get(), "voice_show_panel", bool(*voice.showPanel));
     wire::put(json.get(), "voice_launch_key",
               Key::keyListToString(*voice.launchKey));
     wire::put(json.get(), "voice_hold_key",
@@ -3011,8 +3015,9 @@ class WeType : public InputMethodEngineV2 {
       s->initialPanelShown = true;
       s->initialPanelDeadline = 0;
     }
+    const bool showVoicePanel = *config_.voice->showPanel;
     Text aux;
-    if (voice)
+    if (voice && showVoicePanel)
       aux = Text("🎙 语音输入 " + std::string(voiceLevel_ / 12, '|'));
     else if (s->vMenu != VMenu::None)
       aux = Text(s->vMenuTitle);
@@ -3045,16 +3050,19 @@ class WeType : public InputMethodEngineV2 {
     }
     ic->inputPanel().setClientPreedit(inlinePreedit ? text : Text());
     // Clients without inline preedit (including some terminal setups) need
-    // to see the composition in the input panel.
-    ic->inputPanel().setPreedit(inlinePreedit ? Text() : text);
+    // to see the composition in the input panel unless voice panel output is
+    // explicitly suppressed for an external indicator/HUD.
+    ic->inputPanel().setPreedit(
+        inlinePreedit || (voice && !showVoicePanel) ? Text() : text);
     Text status;
-    if (voice)
+    if (voice && showVoicePanel)
       status.append(voicePhase_ == "polishing"
                         ? "正在整理… Enter 立即上屏 · Esc 取消"
                     : voiceRecording_
                         ? "正在聆听… 空格结束 · Esc 取消"
                         : "正在识别… Enter 立即上屏 · Esc 取消");
-    else if (voiceSession_ == s->id && voiceStatusUntil_)
+    else if (voiceSession_ == s->id && voiceStatusUntil_ &&
+             (showVoicePanel || voicePhase_ != "error"))
       status.append(voiceError_);
     else if (!englishPreedit && s->numericPreview.empty() &&
              !displayed.empty() && (failed_ || !ready_))

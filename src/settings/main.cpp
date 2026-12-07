@@ -1502,6 +1502,12 @@ int main(int argc, char **argv) {
                                settings.value("voice_copy_to_clipboard"), true),
                            true, "voice_copy_to_clipboard"),
                     74),
+                row("显示语音状态面板",
+                    "语音期间在输入法候选框中显示状态与提示；关闭后可配合外部状态栏或悬浮提示使用",
+                    toggle(wetype::settingBool(
+                               settings.value("voice_show_panel"), true),
+                           true, "voice_show_panel"),
+                    74),
                 row("语音智能整理", "仅原版在线识别可用",
                     polishToggle,
                     64)}));
