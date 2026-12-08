@@ -259,6 +259,19 @@ static size_t candidateArraySize(json_object *array) {
   return array && json_object_is_type(array, json_type_array)
              ? json_object_array_length(array) : 0;
 }
+template <typename Panel> static bool hasCustomCandidatePanel(const Panel &panel) {
+  if constexpr (requires { panel.customInputPanelCallback(); }) {
+    if (panel.customInputPanelCallback())
+      return true;
+  }
+  if constexpr (requires { panel.customVirtualKeyboardCallback(); })
+    return bool(panel.customVirtualKeyboardCallback());
+  return false;
+}
+static bool usesDesktopCandidatePanel(InputContext *ic) {
+  return !ic->capabilityFlags().test(CapabilityFlag::ClientSideInputPanel) &&
+         !hasCustomCandidatePanel(ic->inputPanel());
+}
 #ifdef WETYPE_HAVE_KIMPANEL_DBUS
 constexpr char kCandidateGridService[] = "org.fcitx.WeTypeX.CandidateGrid";
 constexpr char kCandidateGridPanelPath[] = "/org/kde/impanel/candidate_grid";
@@ -278,9 +291,7 @@ class CandidateGridSelection : public dbus::ObjectVTable<CandidateGridSelection>
     instance_->inputContextManager().foreachFocused([&](InputContext *ic) {
       const auto list = ic->inputPanel().candidateList();
       if (list && int32_t(list->layoutHint()) == layout &&
-          !ic->capabilityFlags().test(CapabilityFlag::ClientSideInputPanel) &&
-          !ic->inputPanel().customInputPanelCallback() &&
-          !ic->inputPanel().customVirtualKeyboardCallback()) {
+          usesDesktopCandidatePanel(ic)) {
         match = ic;
         return false;
       }
@@ -3882,9 +3893,7 @@ class WeType : public InputMethodEngineV2 {
 
   bool usesDesktopKimpanel(InputContext *ic) const {
     return instance_->userInterfaceManager().currentUI() == "kimpanel" &&
-           !ic->capabilityFlags().test(CapabilityFlag::ClientSideInputPanel) &&
-           !ic->inputPanel().customInputPanelCallback() &&
-           !ic->inputPanel().customVirtualKeyboardCallback();
+           usesDesktopCandidatePanel(ic);
   }
 
   bool canExpandCandidates(InputContext *ic, const State *s) const {
