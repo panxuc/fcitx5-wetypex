@@ -265,12 +265,22 @@ constexpr char kCandidateGridPanelPath[] = "/org/kde/impanel/candidate_grid";
 
 class CandidateGridSelection : public dbus::ObjectVTable<CandidateGridSelection> {
   Instance *instance_;
+  std::string panelOwner_;
+
+  bool fromPanel() const {
+    const auto *message = currentMessage();
+    return message && !panelOwner_.empty() && message->sender() == panelOwner_ &&
+           instance_->userInterfaceManager().currentUI() == "kimpanel";
+  }
 
   InputContext *contextForLayout(int32_t layout) const {
     InputContext *match = nullptr;
     instance_->inputContextManager().foreachFocused([&](InputContext *ic) {
       const auto list = ic->inputPanel().candidateList();
-      if (list && int32_t(list->layoutHint()) == layout) {
+      if (list && int32_t(list->layoutHint()) == layout &&
+          !ic->capabilityFlags().test(CapabilityFlag::ClientSideInputPanel) &&
+          !ic->inputPanel().customInputPanelCallback() &&
+          !ic->inputPanel().customVirtualKeyboardCallback()) {
         match = ic;
         return false;
       }
@@ -282,16 +292,18 @@ class CandidateGridSelection : public dbus::ObjectVTable<CandidateGridSelection>
 public:
   explicit CandidateGridSelection(Instance *instance) : instance_(instance) {}
 
+  void setPanelOwner(const std::string &owner) { panelOwner_ = owner; }
+
   void select(int32_t layout, int32_t slot) {
-    auto *ic = instance_->lastFocusedInputContext();
-    if (!ic || !ic->hasFocus() || slot < 0)
+    if (slot < 0 || !(uint32_t(layout) & kCandidateGridLayout) || !fromPanel())
       return;
-    const auto list = ic->inputPanel().candidateList();
     // The frame is carried by the displayed layout. Ignore a click on a
     // frame invalidated by a new spelling, focus change or cloud refresh.
-    if (list && (uint32_t(layout) & kCandidateGridLayout) &&
-        int32_t(list->layoutHint()) == layout && slot < list->size())
-      list->candidate(slot).select(ic);
+    if (auto *ic = contextForLayout(layout)) {
+      const auto list = ic->inputPanel().candidateList();
+      if (slot < list->size())
+        list->candidate(slot).select(ic);
+    }
   }
 
   std::vector<std::string> candidateActions(int32_t layout);
@@ -541,8 +553,7 @@ public:
 
 #ifdef WETYPE_HAVE_KIMPANEL_DBUS
 std::vector<std::string> CandidateGridSelection::candidateActions(int32_t layout) {
-  if (!(uint32_t(layout) & kCandidateActionsLayout) ||
-      instance_->userInterfaceManager().currentUI() != "kimpanel")
+  if (!(uint32_t(layout) & kCandidateActionsLayout) || !fromPanel())
     return {};
   if (auto *ic = contextForLayout(layout)) {
     const auto list = ic->inputPanel().candidateList();
@@ -2754,10 +2765,16 @@ class WeType : public InputMethodEngineV2 {
   bool doubleVTools(const State *s) const {
     return *config_.shortcuts->vMode &&
            *config_.input->mode == wetype_config::InputMode::DoublePinyin &&
-           !s->vMode && s->preedit == "v" && s->cursor == 1;
+           Key(FcitxKey_v).checkKeyList(*config_.shortcuts->vModeKeys) &&
+           !s->english && !s->vMode && s->preedit == "v" && s->cursor == 1;
   }
   int vToolCount(const State *s) const {
     return doubleVTools(s) ? int(std::size(kVTools)) : 0;
+  }
+  bool vModeShortcut(const Key &key) const {
+    return *config_.shortcuts->vMode &&
+           *config_.input->mode != wetype_config::InputMode::Wubi &&
+           key.checkKeyList(*config_.shortcuts->vModeKeys);
   }
   bool bareVEnabled() const {
     return *config_.shortcuts->vMode &&
@@ -3891,6 +3908,27 @@ class WeType : public InputMethodEngineV2 {
                ? loaded - loaded % pageSize_ : loaded;
   }
 
+#ifdef WETYPE_HAVE_KIMPANEL_DBUS
+  void refreshKimpanelCandidates() {
+    instance_->inputContextManager().foreachFocused([this](InputContext *ic) {
+      auto *s = state(ic);
+      if (s->active && !s->english && !s->selectionPending &&
+          s->inputSeq <= s->applied &&
+          !ic->capabilityFlags().test(CapabilityFlag::Password) &&
+          usesDesktopKimpanel(ic) && !s->preedit.empty() &&
+          s->vMenu == VMenu::None) {
+        if (!canExpandCandidates(ic, s)) {
+          s->candidateGrid = false;
+          s->pendingCandidateRow = -1;
+        }
+        updateCandidates(ic, s);
+        panel(ic, s);
+      }
+      return true;
+    });
+  }
+#endif
+
   void updateCandidates(InputContext *ic, State *s) {
     auto *candidates = s->candidates.get();
     const int nativeCount = int(std::min(size_t(INT_MAX - std::size(kVTools)),
@@ -4004,17 +4042,26 @@ public:
                 candidateActionsRequest_.reset();
                 candidateGridRows_ = 1;
                 candidateActionsSupported_ = false;
+                candidateGridSelection_->setPanelOwner(owner);
+                refreshKimpanelCandidates();
                 if (owner.empty())
                   return;
                 auto receiveRows = [this](dbus::Message &message) {
                   int32_t rows = 1;
-                  if (!message.isError() && (message >> rows))
-                    candidateGridRows_ = std::clamp(rows, 1, 5);
+                  if (!message.isError() && (message >> rows)) {
+                    rows = std::clamp(rows, 1, 5);
+                    if (std::exchange(candidateGridRows_, rows) != rows)
+                      refreshKimpanelCandidates();
+                  }
                   return true;
                 };
                 candidateRowsSignal_ = bus->addMatch(
                     dbus::MatchRule(owner, kCandidateGridPanelPath,
-                                    kCandidateGridService, "RowsChanged"), receiveRows);
+                                    kCandidateGridService, "RowsChanged"),
+                    [this, receiveRows](dbus::Message &message) {
+                      candidateRowsRequest_.reset();
+                      return receiveRows(message);
+                    });
                 auto request = bus->createMethodCall(owner.c_str(), kCandidateGridPanelPath,
                                                      kCandidateGridService, "GetRows");
                 candidateRowsRequest_ = request.callAsync(1000000, receiveRows);
@@ -4022,7 +4069,9 @@ public:
                                                      kCandidateGridService, "SupportsCandidateActions");
                 candidateActionsRequest_ = actions.callAsync(1000000, [this](dbus::Message &message) {
                   bool supported = false;
-                  candidateActionsSupported_ = !message.isError() && (message >> supported) && supported;
+                  if (!message.isError() && (message >> supported) &&
+                      std::exchange(candidateActionsSupported_, supported) != supported)
+                    refreshKimpanelCandidates();
                   return true;
                 });
               });
@@ -4595,6 +4644,10 @@ public:
     }
     auto candidates = ic->inputPanel().candidateList();
     auto *list = dynamic_cast<CommonCandidateList *>(candidates.get());
+    if (pageIndex < 0 && doubleVTools(s) &&
+        !candidateArraySize(s->candidates.get()) &&
+        (!list || list->cursorIndex() <= 0))
+      return send(ic, "raw");
     const int index = pageIndex < 0 && list ? std::max(list->cursorIndex(), 0)
                       : s->candidateGrid ? s->candidatePage * pageSize_ -
                                                 s->candidateGridStart + pageIndex
@@ -4655,12 +4708,11 @@ public:
     if (std::exchange(s->capsLock, locked) != locked && s->english)
       ic->updateUserInterface(UserInterfaceComponent::StatusArea);
   }
-  void modeChanged(InputContext *ic, State *s, bool notify = true,
-                   const char *message = nullptr) {
+  void modeChanged(InputContext *ic, State *s, bool notify = true) {
     ic->updateUserInterface(UserInterfaceComponent::StatusArea);
     if (notify && s->active && ic->hasFocus() &&
         !ic->capabilityFlags().test(CapabilityFlag::Password))
-      showModeInfo(instance_, ic, message ? message : modeDescription(s));
+      showModeInfo(instance_, ic, modeDescription(s));
   }
   void switchLanguage(InputContext *ic, State *s) {
     flushNumericPreview(ic, s);
@@ -4693,7 +4745,7 @@ public:
     s->modifierCandidate = Key();
     ic->inputPanel().reset();
     panel(ic, s);
-    modeChanged(ic, s, true, s->english ? "英" : "中");
+    modeChanged(ic, s);
   }
   void keyEvent(const InputMethodEntry &, KeyEvent &e) override {
     auto key = e.key();
@@ -4825,9 +4877,7 @@ public:
             (*config_.shortcuts->halfFull && key.checkKeyList(*config_.shortcuts->halfFullKeys)) ||
             (*config_.shortcuts->selectCtrl && bareModifier(key) &&
              (sym == FcitxKey_Control_L || sym == FcitxKey_Control_R)) ||
-            (*config_.shortcuts->vMode && !s->english &&
-             *config_.input->mode == wetype_config::InputMode::Pinyin &&
-             key.checkKeyList(*config_.shortcuts->vModeKeys)) ||
+            (!s->english && vModeShortcut(key)) ||
             (networkEnabled_ && *config_.shortcuts->aiAssistant && key.checkKeyList(*config_.shortcuts->aiAssistantKeys)) ||
             (voiceAvailable() &&
              ((*config_.voice->launchShortcut && key.checkKeyList(*config_.voice->launchKey)) ||
@@ -5150,10 +5200,7 @@ public:
       return;
     }
     const bool hasComposition = !s->preedit.empty() || s->vMenu != VMenu::None;
-    const bool vModeKey = *config_.shortcuts->vMode &&
-                          *config_.input->mode ==
-                              wetype_config::InputMode::Pinyin &&
-                          key.checkKeyList(*config_.shortcuts->vModeKeys);
+    const bool vModeKey = vModeShortcut(key);
     const bool idleShortcut =
         (!s->english && s->vMode && vModeKey) ||
         (!hasComposition &&
@@ -5439,9 +5486,11 @@ public:
       list = dynamic_cast<CommonCandidateList *>(ic->inputPanel().candidateList().get());
     }
     const int gridTotal = s->candidateTotal + vToolCount(s);
+    const bool previousRow = pageUp || (s->candidateGrid && sym == FcitxKey_Up);
+    const bool nextRow = pageDown || (s->candidateGrid && sym == FcitxKey_Down);
     if (gridEligible && list && !commandModifiers &&
         (s->candidateGrid || (pageDown && gridTotal > pageSize_)) &&
-        (pageDown || pageUp || sym == FcitxKey_Left || sym == FcitxKey_Right)) {
+        (nextRow || previousRow || sym == FcitxKey_Left || sym == FcitxKey_Right)) {
       if (s->inputSeq > s->applied) {
         s->deferredKeys.push_back({e.rawKey(), false, e.time(), replayingForwarded_});
         s->selectionPending = true;
@@ -5450,10 +5499,10 @@ public:
       }
       s->candidateGrid = true;
       const int loaded = candidateDisplayCount(s);
-      if (pageDown || pageUp) {
-        const int row = std::max(0, s->candidatePage + (pageDown ? 1 : -1));
+      if (nextRow || previousRow) {
+        const int row = std::max(0, s->candidatePage + (nextRow ? 1 : -1));
         const int start = row * pageSize_;
-        if (pageUp)
+        if (previousRow)
           s->pendingCandidateRow = -1;
         if (start < loaded) {
           s->pendingCandidateRow = -1;

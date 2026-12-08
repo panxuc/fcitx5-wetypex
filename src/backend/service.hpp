@@ -157,6 +157,8 @@ static void configure_cloud_session(unsigned char *config) {
   *(uint32_t *)(config + 0x54) = 1; // cloud.process_input.predict_next_n
 }
 constexpr size_t kLegacyCandidateLimit = 50;
+constexpr size_t kExtendedCandidateLimit = 512;
+constexpr size_t kExtendedCandidateBytes = 1024 * 1024;
 
 static void read_service_candidates(void *iterator,
                                     std::vector<ServiceCandidate> &output,
@@ -167,9 +169,14 @@ static void read_service_candidates(void *iterator,
   static const auto next =
       reinterpret_cast<bool (*)(void *, void *)>(syms.at("_wxime_candidate_next"));
   output.clear();
-  for (size_t rank = 0; iterator &&
-       (extendedCandidates || (rank < kLegacyCandidateLimit &&
-                               output.size() < kLegacyCandidateLimit)); ++rank) {
+  const auto limit = extendedCandidates ? kExtendedCandidateLimit
+                                        : kLegacyCandidateLimit;
+  size_t bytes = 0;
+  auto hasRoom = [&](size_t size) {
+    return !extendedCandidates || size <= kExtendedCandidateBytes - bytes;
+  };
+  for (size_t rank = 0; iterator && rank < limit && output.size() < limit;
+       ++rank) {
     alignas(16) unsigned char c[512]{};
     if (!next(iterator, c))
       break;
@@ -201,6 +208,8 @@ static void read_service_candidates(void *iterator,
     candidate.cloud = marker == 0xfffd && origin == 11000;
     if (id && n)
       candidate.id.assign(id, id + n);
+    const auto candidateBytes = candidate.text.size() +
+                                candidate.engineText.size() + candidate.id.size();
     // Calendar candidates carry their display formats as linked C API info
     // nodes, not in the base word (which remains "日期" or "时间").
     // NewAndCopyCandidateInfoToCStruct: type +0, next +8; TimeFormat (9)
@@ -214,18 +223,22 @@ static void read_service_candidates(void *iterator,
       uint32_t type = 0, length = 0;
       const char *value = nullptr;
       memcpy(&type, node, sizeof(type));
-      if (type == 9 &&
-          (extendedCandidates || output.size() < (calendarFirst ? 50U : 49U))) {
+      if (type == 9 && output.size() < (calendarFirst ? limit : limit - 1)) {
         memcpy(&value, node + 16, sizeof(value));
         memcpy(&length, node + 24, sizeof(length));
         if (length > 65536 || (!value && length))
           _exit(89);
         if (length) {
+          const auto formatBytes = size_t(length) * 2 + candidate.id.size();
+          if (!hasRoom(formatBytes))
+            break;
           auto formatted = candidate;
           formatted.calendarFormat = true;
           formatted.text.assign(value, length);
           formatted.engineText = formatted.text;
           output.push_back(std::move(formatted));
+          if (extendedCandidates)
+            bytes += formatBytes;
           expanded = true;
         }
       }
@@ -235,8 +248,13 @@ static void read_service_candidates(void *iterator,
       // Keep the original format group together. Ordinary typing promotes
       // one lexical candidate after the complete iterator has been read.
       std::rotate(output.begin(), output.begin() + formatBegin, output.end());
-    } else
+    } else {
+      if (!hasRoom(candidateBytes))
+        break;
       output.push_back(std::move(candidate));
+      if (extendedCandidates)
+        bytes += candidateBytes;
+    }
   }
   if (!calendarFirst) {
     const auto word = std::find_if(output.begin(), output.end(),
