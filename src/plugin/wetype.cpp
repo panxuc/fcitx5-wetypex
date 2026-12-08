@@ -247,7 +247,6 @@ struct State : InputContextProperty {
   uint64_t appliedUpdate = 0;
   uint64_t initialPanelDeadline = 0;
   uint64_t initialPanelInputSeq = 0;
-  bool initialPanelShown = false;
   uint64_t cloudPollUntil = 0, lastCloudPoll = 0;
   int candidatePage = 0, candidateCursor = 0;
   wire::Json candidates, cloudFlags;
@@ -2980,27 +2979,30 @@ class WeType : public InputMethodEngineV2 {
     const bool localPreedit =
         voice || englishPreedit || !s->numericPreview.empty() || s->vMode ||
         s->vMenu != VMenu::None;
-    if (s->preedit.empty() || localPreedit) {
-      s->initialPanelDeadline = 0;
-      s->initialPanelShown = false;
-    } else if (s->selectionPending && s->seq > s->applied && !failed_) {
+    if (!localPreedit && s->selectionPending && s->seq > s->applied &&
+        !failed_) {
       // Preserve the current panel while a commit/selection reply is in
       // flight. Stripping candidates before the reply arrives shrinks a
       // candidate-preedit popup into a preedit-only box, causing Wayland
       // compositors to reposition and flash it right before it closes.
       s->initialPanelDeadline = 0;
       return;
-    } else if (s->inputSeq > s->applied && !failed_ &&
+    }
+    const bool pendingSpelling = !localPreedit && !s->preedit.empty() &&
+                                 s->inputSeq > s->applied && !failed_;
+    const auto candidates = ic->inputPanel().candidateList();
+    const bool keepCandidates = pendingSpelling && candidates && candidates->size();
+    if (keepCandidates && !inlinePreedit) {
+      s->initialPanelDeadline = 0;
+      return;
+    }
+    if (pendingSpelling && !inlinePreedit &&
                s->initialPanelInputSeq != s->inputSeq) {
       const auto time = now(CLOCK_MONOTONIC);
       if (!s->initialPanelDeadline) {
-        // Authoritative display_preedit (English words without pinyin
-        // apostrophes such as "chat", double-pinyin segmentation, smart
-        // correction) and updated candidates come from the core. Preserve the
-        // previous frame until the reply rather than flashing a local fallback
-        // preedit paired with stale candidates. Do not restart this deadline
-        // on each key: slow/startup paths still get feedback promptly.
-        s->initialPanelDeadline = time + 32000;
+        // Show a spelling-only fallback on slow or cold starts. A visible
+        // candidate frame above keeps its spelling until the core updates both.
+        s->initialPanelDeadline = time + 16000;
         if (timer_) {
           timer_->setAccuracy(1000);
           timer_->setTime(std::min(timer_->time(), s->initialPanelDeadline));
@@ -3009,28 +3011,15 @@ class WeType : public InputMethodEngineV2 {
       if (time < s->initialPanelDeadline)
         return;
       s->initialPanelInputSeq = s->inputSeq;
-      s->initialPanelShown = true;
-      s->initialPanelDeadline = 0;
-    } else {
-      s->initialPanelShown = true;
-      s->initialPanelDeadline = 0;
     }
-    Text aux;
-    if (voice)
-      aux = Text("🎙 语音输入 " + std::string(voiceLevel_ / 12, '|'));
-    else if (s->vMenu != VMenu::None)
-      aux = Text(s->vMenuTitle);
-    else if (s->vCalculator)
-      aux = Text("计算：输入表达式，空格选取结果");
-    else if (s->preedit == "v" && pendingVPrefix(s))
-      aux = Text("空格打开快捷工具，继续输入英文或计算式；Enter 输入 v");
-    ic->inputPanel().setAuxUp(aux);
+    s->initialPanelDeadline = 0;
     const std::string displayed =
         voice ? voiceText_
         : !s->numericPreview.empty() ? s->numericPreview
         : englishPreedit ? s->englishWord
         : !s->displayPreedit.empty() ? s->displayPreedit
-        : !s->vMode && *config_.input->mode == wetype_config::InputMode::Pinyin
+        : !pendingSpelling && !s->vMode &&
+              *config_.input->mode == wetype_config::InputMode::Pinyin
             ? formatPinyinPreedit(s->preedit)
             : s->preedit;
     // Text("") contains one empty segment and is not empty to Fcitx UI.
@@ -3048,6 +3037,22 @@ class WeType : public InputMethodEngineV2 {
               : displayCursorForRaw(s->preedit, displayed, s->cursor));
     }
     ic->inputPanel().setClientPreedit(inlinePreedit ? text : Text());
+    if (keepCandidates) {
+      // Fcitx can commit inline preedit on focus-out. Keep the application's
+      // spelling current without redrawing the desktop popup's old candidates.
+      ic->updatePreedit();
+      return;
+    }
+    Text aux;
+    if (voice)
+      aux = Text("🎙 语音输入 " + std::string(voiceLevel_ / 12, '|'));
+    else if (s->vMenu != VMenu::None)
+      aux = Text(s->vMenuTitle);
+    else if (s->vCalculator)
+      aux = Text("计算：输入表达式，空格选取结果");
+    else if (s->preedit == "v" && pendingVPrefix(s))
+      aux = Text("空格打开快捷工具，继续输入英文或计算式；Enter 输入 v");
+    ic->inputPanel().setAuxUp(aux);
     // Clients without inline preedit (including some terminal setups) need
     // to see the composition in the input panel.
     ic->inputPanel().setPreedit(inlinePreedit ? Text() : text);
@@ -3285,7 +3290,6 @@ class WeType : public InputMethodEngineV2 {
         s->initialPanelInputSeq = 0;
         s->appliedUpdate = 0;
         s->initialPanelDeadline = 0;
-        s->initialPanelShown = false;
         s->selectionPending = false;
         s->deferredKeys.clear();
         s->modifierCandidate = Key();
@@ -3863,7 +3867,6 @@ public:
                 if (!s->active || !ic->hasFocus() ||
                     ic->capabilityFlags().test(CapabilityFlag::Password)) {
                   s->initialPanelDeadline = 0;
-                  s->initialPanelShown = false;
                 } else if (time >= s->initialPanelDeadline)
                   panel(ic, s);
                 if (s->initialPanelDeadline &&
@@ -4105,7 +4108,6 @@ public:
     s->deferredKeys.clear();
     ++s->epoch;
     s->initialPanelDeadline = 0;
-    s->initialPanelShown = false;
     s->numericPreview.clear();
     s->preedit.clear();
     s->englishWord.clear();
