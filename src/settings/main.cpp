@@ -1,4 +1,5 @@
 #include "../common/appearance.hpp"
+#include "../common/punctuation_override.hpp"
 #include "../common/qt_helpers.hpp"
 #include "original_windows.hpp"
 #include <fcitxqtkeysequencewidget.h>
@@ -16,6 +17,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QFormLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -111,6 +113,63 @@ static bool writeSetting(const QString &key, const QJsonValue &value) {
                             "org.fcitx.Fcitx.Controller1");
   controller.asyncCall("ReloadAddonConfig", "wetypex");
   return true;
+}
+static void editPunctuationMappings(QWidget *owner) {
+  QDialog dialog(owner);
+  dialog.setWindowTitle("自定义中文标点");
+  dialog.resize(380, 425);
+  auto *layout = new QVBoxLayout(&dialog);
+  layout->addWidget(new QLabel("每个按键填写一个字符。留空使用默认。"));
+  auto *scroll = new QScrollArea;
+  auto *entries = new QWidget;
+  auto *form = new QFormLayout(entries);
+  const auto current = readSettings().value("punctuation_overrides").toObject();
+  QMap<QString, QLineEdit *> fields;
+  for (uint32_t key = 0x21; key <= 0x7e; ++key) {
+    if (!wetype::isPunctuationOverrideKey(key))
+      continue;
+    const QString symbol(QChar(static_cast<ushort>(key)));
+    auto *field = new QLineEdit(current.value(symbol).toString());
+    field->setAccessibleName(symbol);
+    field->setPlaceholderText("默认");
+    form->addRow(symbol, field);
+    fields.insert(symbol, field);
+  }
+  scroll->setWidget(entries);
+  scroll->setWidgetResizable(true);
+  layout->addWidget(scroll);
+  auto *buttons = new QHBoxLayout;
+  buttons->addStretch();
+  auto *cancel = new QPushButton("取消");
+  auto *save = greenButton("保存");
+  buttons->addWidget(cancel);
+  buttons->addWidget(save);
+  layout->addLayout(buttons);
+  QObject::connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
+  QObject::connect(save, &QPushButton::clicked, &dialog, [&] {
+    QJsonObject mappings;
+    for (auto it = fields.cbegin(); it != fields.cend(); ++it) {
+      const auto text = it.value()->text();
+      if (text.isEmpty())
+        continue;
+      const auto scalars = text.toUcs4();
+      if (scalars.size() != 1 ||
+          !wetype::isPunctuationOverrideValue(scalars.front())) {
+        QMessageBox::warning(&dialog, "自定义中文标点",
+                             QString("按键 %1 需要一个可见字符。").arg(it.key()));
+        it.value()->setFocus();
+        scroll->ensureWidgetVisible(it.value());
+        return;
+      }
+      mappings.insert(it.key(), text);
+    }
+    if (!writeSetting("punctuation_overrides", mappings)) {
+      QMessageBox::warning(&dialog, "自定义中文标点", "无法保存标点设置。");
+      return;
+    }
+    dialog.accept();
+  });
+  dialog.exec();
 }
 static QJsonObject engineControl(const QJsonObject &request,
                                  QString *error = nullptr) {
@@ -1282,6 +1341,9 @@ int main(int argc, char **argv) {
   auto *rememberPunctuation =
       toggle(wetype::settingBool(settings.value("remember_punctuation"), false),
              true, "remember_punctuation");
+  auto *punctuationMappings = new QPushButton("设置...");
+  QObject::connect(punctuationMappings, &QPushButton::clicked, &window,
+                   [&window] { editPunctuationMappings(&window); });
   QObject::connect(&app, &QGuiApplication::applicationStateChanged, input.widget,
                    [=](Qt::ApplicationState state) {
                      if (state != Qt::ApplicationActive)
@@ -1297,6 +1359,7 @@ int main(int argc, char **argv) {
   input.body->addWidget(rowsCard(
       {row("中文模式默认使用中文标点", "关闭后默认使用 , . ! ? 等英文标点，独立于全半角",
            chinesePunctuation),
+       row("自定义中文标点", "为中文半角标点设置单键输出", punctuationMappings),
        row("记住中英文标点切换", "开启后，Ctrl + . 的选择成为默认偏好，切换输入框或重启后仍保留",
            rememberPunctuation),
        row("输入中文时，将「/?」按键替换为 、", {},

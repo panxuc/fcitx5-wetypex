@@ -1,9 +1,11 @@
 #include "../common/appearance.hpp"
 #include "../common/json.hpp"
+#include "../common/punctuation_override.hpp"
 #include "config.hpp"
 #include "english_dictionary.hpp"
 #include "wechat_emoji.hpp"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cctype>
 #include <clipboard_public.h>
@@ -1024,6 +1026,7 @@ class WeType : public InputMethodEngineV2 {
   bool vertical_ = false, chinesePunctuation_ = true, slashPunctuation_ = true,
        symbolAutoChange_ = true, clipboardEnabled_ = false,
        networkEnabled_ = true;
+  std::array<std::string, 128> punctuationMappings_;
   wetype_config::WeTypeConfig config_;
   wire::Json engineSettings_;
   using IdentityStamp =
@@ -1260,6 +1263,12 @@ class WeType : public InputMethodEngineV2 {
             !ic->capabilityFlags().test(CapabilityFlag::Sensitive));
       }
   }
+  bool hasPunctuationMapping(State *s, char ascii, bool asciiMode) const {
+    const auto index = static_cast<unsigned char>(ascii);
+    return !asciiMode && !s->fullWidth && !englishPunctuation(s) &&
+           wetype::isPunctuationOverrideKey(index) &&
+           !punctuationMappings_[index].empty();
+  }
   std::string mappedSymbol(State *s, char ascii, bool asciiMode) const {
     const auto *entry = punctuationEntry(ascii);
     if (!entry)
@@ -1268,6 +1277,8 @@ class WeType : public InputMethodEngineV2 {
     // The punctuation preference applies only in the default character form.
     if (s->fullWidth)
       return asciiMode ? entry->englishFull : entry->full;
+    if (hasPunctuationMapping(s, ascii, asciiMode))
+      return punctuationMappings_[static_cast<unsigned char>(ascii)];
     const bool useEnglish = asciiMode || englishPunctuation(s);
     if (ascii == '/' && slashPunctuation_ && !useEnglish)
       return "、";
@@ -1477,11 +1488,13 @@ class WeType : public InputMethodEngineV2 {
     const auto *entry = punctuationEntry(ascii);
     if (!entry)
       return false;
+    const bool customized = hasPunctuationMapping(s, ascii, asciiMode);
     const bool sameView = quoteCaret && quoteCaret->key == ascii &&
                           quoteCaret->matches(ic->surroundingText());
     const auto context = symbolContext(
         ic, sameView ? std::optional(quoteCaret->expected) : std::nullopt);
-    if (!asciiMode && !entry->pairType && s->pendingPairKey == ascii &&
+    if (!customized && !asciiMode && !entry->pairType &&
+        s->pendingPairKey == ascii &&
         !s->pendingPairRight.empty() &&
         mappedSymbol(s, ascii, false) == s->pendingPairRight &&
         nextSurroundingTextIs(ic, s->pendingPairRight)) {
@@ -1494,7 +1507,7 @@ class WeType : public InputMethodEngineV2 {
     // symbol and clears it when processing another mapped Chinese symbol.
     if (!asciiMode)
       finishPair(s);
-    const bool autoChangeActive = symbolAutoChange_ && !asciiMode &&
+    const bool autoChangeActive = !customized && symbolAutoChange_ && !asciiMode &&
                                   !englishPunctuation(s) &&
                                   !s->fullWidth;
     const bool numeric = autoChangeActive && s->symbolAutoState;
@@ -1533,7 +1546,7 @@ class WeType : public InputMethodEngineV2 {
       return true;
     }
     auto [left, right] = splitPair(mapped);
-    if (entry->pairType && !right.empty()) {
+    if (!customized && entry->pairType && !right.empty()) {
       if (asciiMode) {
         // getAppositeCharInEngMode returns the first mapped character only.
         emit(left);
@@ -1655,6 +1668,23 @@ class WeType : public InputMethodEngineV2 {
     slashPunctuation_ = !slash || json_object_get_boolean(slash);
     auto *symbolChange = wire::get(j.get(), "symbol_auto_change");
     symbolAutoChange_ = !symbolChange || json_object_get_boolean(symbolChange);
+    punctuationMappings_.fill({});
+    if (auto *mappings = wire::get(j.get(), "punctuation_overrides");
+        mappings && json_object_is_type(mappings, json_type_object)) {
+      json_object_object_foreach(mappings, key, value) {
+        const auto index = static_cast<unsigned char>(key[0]);
+        if (!wetype::isPunctuationOverrideKey(index) || key[1] ||
+            !json_object_is_type(value, json_type_string))
+          continue;
+        const std::string_view text(json_object_get_string(value),
+                                    json_object_get_string_len(value));
+        uint32_t scalar = 0;
+        if (!text.empty() &&
+            utf8::getNextChar(text.begin(), text.end(), &scalar) == text.end() &&
+            wetype::isPunctuationOverrideValue(scalar))
+          punctuationMappings_[index] = text;
+      }
+    }
     clipboardEnabled_ =
         json_object_get_boolean(wire::get(j.get(), "clipboard_enabled"));
     networkEnabled_ =
@@ -1849,7 +1879,8 @@ class WeType : public InputMethodEngineV2 {
     for (const char *key : {"page_size", "vertical", "preedit_position",
                             "candidate_label_style", "candidate_size",
                             "theme_mode", "chinese_punctuation",
-                            "remember_punctuation", "voice_provider", "local_voice_model"})
+                            "remember_punctuation", "punctuation_overrides",
+                            "voice_provider", "local_voice_model"})
       if (j && json_object_is_type(j.get(), json_type_object))
         json_object_object_del(j.get(), key);
     engineSettings_ = std::move(j);
@@ -5338,7 +5369,8 @@ public:
       std::string mapped = mappedSymbol(s, asciiChar, false);
       int pairCursor = -1;
       auto [left, right] = splitPair(mapped);
-      if (entry->pairType && !right.empty()) {
+      if (!hasPunctuationMapping(s, asciiChar, false) &&
+          entry->pairType && !right.empty()) {
         auto context = symbolContext(ic);
         // The selected candidate replaces the application's selection first.
         // Do not wrap that old selection again after committing the word.
