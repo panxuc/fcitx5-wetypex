@@ -259,18 +259,26 @@ static size_t candidateArraySize(json_object *array) {
   return array && json_object_is_type(array, json_type_array)
              ? json_object_array_length(array) : 0;
 }
-template <typename Panel> static bool hasCustomCandidatePanel(const Panel &panel) {
-  if constexpr (requires { panel.customInputPanelCallback(); }) {
-    if (panel.customInputPanelCallback())
-      return true;
-  }
-  if constexpr (requires { panel.customVirtualKeyboardCallback(); })
-    return bool(panel.customVirtualKeyboardCallback());
+template <typename Panel>
+static auto hasInputPanelCallback(const Panel &panel, int)
+    -> decltype(bool(panel.customInputPanelCallback())) {
+  return bool(panel.customInputPanelCallback());
+}
+template <typename Panel> static bool hasInputPanelCallback(const Panel &, long) {
+  return false;
+}
+template <typename Panel>
+static auto hasVirtualKeyboardCallback(const Panel &panel, int)
+    -> decltype(bool(panel.customVirtualKeyboardCallback())) {
+  return bool(panel.customVirtualKeyboardCallback());
+}
+template <typename Panel> static bool hasVirtualKeyboardCallback(const Panel &, long) {
   return false;
 }
 static bool usesDesktopCandidatePanel(InputContext *ic) {
   return !ic->capabilityFlags().test(CapabilityFlag::ClientSideInputPanel) &&
-         !hasCustomCandidatePanel(ic->inputPanel());
+         !hasInputPanelCallback(ic->inputPanel(), 0) &&
+         !hasVirtualKeyboardCallback(ic->inputPanel(), 0);
 }
 #ifdef WETYPE_HAVE_KIMPANEL_DBUS
 constexpr char kCandidateGridService[] = "org.fcitx.WeTypeX.CandidateGrid";
