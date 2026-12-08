@@ -1685,6 +1685,8 @@ class WeType : public InputMethodEngineV2 {
           punctuationMappings_[index] = text;
       }
     }
+    if (j && json_object_is_type(j.get(), json_type_object))
+      json_object_object_del(j.get(), "punctuation_overrides");
     clipboardEnabled_ =
         json_object_get_boolean(wire::get(j.get(), "clipboard_enabled"));
     networkEnabled_ =
@@ -1879,8 +1881,7 @@ class WeType : public InputMethodEngineV2 {
     for (const char *key : {"page_size", "vertical", "preedit_position",
                             "candidate_label_style", "candidate_size",
                             "theme_mode", "chinese_punctuation",
-                            "remember_punctuation", "punctuation_overrides",
-                            "voice_provider", "local_voice_model"})
+                            "remember_punctuation", "voice_provider", "local_voice_model"})
       if (j && json_object_is_type(j.get(), json_type_object))
         json_object_object_del(j.get(), key);
     engineSettings_ = std::move(j);
