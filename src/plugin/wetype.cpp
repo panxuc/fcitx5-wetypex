@@ -5488,9 +5488,15 @@ public:
       return;
     }
 
+    const bool previousCandidate =
+        key.checkKeyList(instance_->globalConfig().defaultPrevCandidate()) ||
+        sym == FcitxKey_Up;
+    const bool nextCandidate =
+        key.checkKeyList(instance_->globalConfig().defaultNextCandidate()) ||
+        sym == FcitxKey_Down;
     const bool gridEligible = composing && canExpandCandidates(ic, s);
-    const bool collapseGrid = !commandModifiers &&
-        (sym == FcitxKey_Escape || (pageUp && s->candidatePage == 0));
+    const bool collapseGrid = (!commandModifiers && sym == FcitxKey_Escape) ||
+                              (pageUp && s->candidatePage == 0);
     if (s->candidateGrid && (!gridEligible || collapseGrid)) {
       s->candidateGrid = false;
       s->pendingCandidateRow = -1;
@@ -5503,11 +5509,13 @@ public:
       list = dynamic_cast<CommonCandidateList *>(ic->inputPanel().candidateList().get());
     }
     const int gridTotal = s->candidateTotal + vToolCount(s);
-    const bool previousRow = pageUp || (s->candidateGrid && sym == FcitxKey_Up);
-    const bool nextRow = pageDown || (s->candidateGrid && sym == FcitxKey_Down);
-    if (gridEligible && list && !commandModifiers &&
+    const bool previousRow = pageUp || (s->candidateGrid && previousCandidate);
+    const bool nextRow = pageDown || (s->candidateGrid && nextCandidate);
+    const bool horizontalGridMovement = !commandModifiers &&
+        (sym == FcitxKey_Left || sym == FcitxKey_Right);
+    if (gridEligible && list &&
         (s->candidateGrid || (pageDown && gridTotal > pageSize_)) &&
-        (nextRow || previousRow || sym == FcitxKey_Left || sym == FcitxKey_Right)) {
+        (nextRow || previousRow || horizontalGridMovement)) {
       if (s->inputSeq > s->applied) {
         s->deferredKeys.push_back({e.rawKey(), false, e.time(), replayingForwarded_});
         s->selectionPending = true;
@@ -5622,12 +5630,6 @@ public:
       e.filterAndAccept();
       return;
     }
-    const bool previousCandidate =
-        key.checkKeyList(instance_->globalConfig().defaultPrevCandidate()) ||
-        sym == FcitxKey_Up;
-    const bool nextCandidate =
-        key.checkKeyList(instance_->globalConfig().defaultNextCandidate()) ||
-        sym == FcitxKey_Down;
     if (composing && list && (previousCandidate || nextCandidate)) {
       if (previousCandidate)
         list->prevCandidate();
