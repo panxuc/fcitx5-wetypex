@@ -2992,8 +2992,19 @@ class WeType : public InputMethodEngineV2 {
                                  s->inputSeq > s->applied && !failed_;
     const auto candidates = ic->inputPanel().candidateList();
     const bool keepCandidates = pendingSpelling && candidates && candidates->size();
-    if (keepCandidates && !inlinePreedit) {
+    if (keepCandidates) {
       s->initialPanelDeadline = 0;
+      if (inlinePreedit) {
+        // Fcitx can commit inline preedit when focus leaves. Update the
+        // application's spelling without repainting the desktop popup.
+        const bool nativeSpelling = !s->displayPreedit.empty();
+        const auto &spelling = nativeSpelling ? s->displayPreedit : s->preedit;
+        Text text(spelling);
+        text.setCursor(std::min(spelling.size(),
+                                nativeSpelling ? s->displayCursor : s->cursor));
+        ic->inputPanel().setClientPreedit(text);
+        ic->updatePreedit();
+      }
       return;
     }
     if (pendingSpelling && !inlinePreedit &&
@@ -3011,8 +3022,20 @@ class WeType : public InputMethodEngineV2 {
       if (time < s->initialPanelDeadline)
         return;
       s->initialPanelInputSeq = s->inputSeq;
+      s->initialPanelDeadline = 0;
+    } else {
+      s->initialPanelDeadline = 0;
     }
-    s->initialPanelDeadline = 0;
+    Text aux;
+    if (voice)
+      aux = Text("🎙 语音输入 " + std::string(voiceLevel_ / 12, '|'));
+    else if (s->vMenu != VMenu::None)
+      aux = Text(s->vMenuTitle);
+    else if (s->vCalculator)
+      aux = Text("计算：输入表达式，空格选取结果");
+    else if (s->preedit == "v" && pendingVPrefix(s))
+      aux = Text("空格打开快捷工具，继续输入英文或计算式；Enter 输入 v");
+    ic->inputPanel().setAuxUp(aux);
     const std::string displayed =
         voice ? voiceText_
         : !s->numericPreview.empty() ? s->numericPreview
@@ -3037,22 +3060,6 @@ class WeType : public InputMethodEngineV2 {
               : displayCursorForRaw(s->preedit, displayed, s->cursor));
     }
     ic->inputPanel().setClientPreedit(inlinePreedit ? text : Text());
-    if (keepCandidates) {
-      // Fcitx can commit inline preedit on focus-out. Keep the application's
-      // spelling current without redrawing the desktop popup's old candidates.
-      ic->updatePreedit();
-      return;
-    }
-    Text aux;
-    if (voice)
-      aux = Text("🎙 语音输入 " + std::string(voiceLevel_ / 12, '|'));
-    else if (s->vMenu != VMenu::None)
-      aux = Text(s->vMenuTitle);
-    else if (s->vCalculator)
-      aux = Text("计算：输入表达式，空格选取结果");
-    else if (s->preedit == "v" && pendingVPrefix(s))
-      aux = Text("空格打开快捷工具，继续输入英文或计算式；Enter 输入 v");
-    ic->inputPanel().setAuxUp(aux);
     // Clients without inline preedit (including some terminal setups) need
     // to see the composition in the input panel.
     ic->inputPanel().setPreedit(inlinePreedit ? Text() : text);
