@@ -145,10 +145,11 @@ class _ArchiveDownloadError(OSError):
 def _archive_request(url, offset, end, validator=None):
     request = urllib.request.Request(url, headers={
         'User-Agent': 'WeTypeX runtime download', 'Accept-Encoding': 'identity',
-        'Range': 'bytes=%d-%d' % (offset, end),
     })
-    if validator:
-        request.add_header('If-Range', validator)
+    if offset is not None:
+        request.add_header('Range', 'bytes=%d-%d' % (offset, end))
+        if validator:
+            request.add_header('If-Range', validator)
     return request
 
 
@@ -201,7 +202,8 @@ def download_runtime_archive(url, output):
     if size is not None and not 0 < size <= ARCHIVE_LIMIT:
         raise ValueError('original archive exceeds its size limit')
     if output.tell() or not validator or not size or size < 16 * 1024 * 1024:
-        return download_archive(opener, url, output, deadline=deadline)
+        return download_archive(opener, url, output, deadline=deadline,
+                                full_response_first=True)
 
     written, reported = 0, 0
     lock, cancel = threading.Lock(), threading.Event()
@@ -235,16 +237,18 @@ def download_runtime_archive(url, output):
     except _ArchiveDownloadError:
         if time.monotonic() >= deadline:
             raise
-        print('Parallel download unavailable; retrying the original archive sequentially',
+        print('Parallel ranges unavailable; requesting the full original archive',
               file=sys.stderr)
         output.seek(0)
         output.truncate()
-        return download_archive(opener, url, output, deadline=deadline)
+        return download_archive(opener, url, output, deadline=deadline,
+                                full_response_first=True)
     output.seek(size)
 
 
 def download_archive(opener, url, output, *, deadline=None, range_end=None,
-                     full_size=None, validator=None, cancel=None, address_offset=0):
+                     full_size=None, validator=None, cancel=None, address_offset=0,
+                     full_response_first=False):
     """Download bounded ranges; the caller verifies the complete archive SHA."""
     limit = ARCHIVE_LIMIT
     segment = 8 * 1024 * 1024
@@ -264,7 +268,10 @@ def download_archive(opener, url, output, *, deadline=None, range_end=None,
         end = min(offset + segment, range_end or limit) - 1
         if offset < 0 or offset >= limit:
             raise ValueError('invalid original archive offset')
-        request = _archive_request(url, offset, end, validator)
+        # Tencent may route Range requests to a different CDN. With no prefix
+        # to resume, fall back to an ordinary GET at the official URL.
+        request_offset = None if full_response_first and offset == 0 else offset
+        request = _archive_request(url, request_offset, end, validator)
         opener.archive_last_host = urllib.parse.urlsplit(url).hostname
         try:
             with opener.open(request, timeout=45) as response:
