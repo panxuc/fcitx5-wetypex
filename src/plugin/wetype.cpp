@@ -3313,8 +3313,7 @@ class WeType : public InputMethodEngineV2 {
                     : voiceRecording_
                         ? "正在聆听… 空格结束 · Esc 取消"
                         : "正在识别… Enter 立即上屏 · Esc 取消");
-    else if (voiceSession_ == s->id && voiceStatusUntil_ &&
-             (showVoicePanel || voicePhase_ != "error"))
+    else if (voiceSession_ == s->id && voiceStatusUntil_)
       status.append(voiceError_);
     else if (!englishPreedit && s->numericPreview.empty() &&
              !displayed.empty() && (failed_ || !ready_))

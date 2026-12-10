@@ -1566,7 +1566,7 @@ int main(int argc, char **argv) {
                            true, "voice_copy_to_clipboard"),
                     74),
                 row("显示语音状态面板",
-                    "语音期间在输入法候选框中显示状态与提示；关闭后可配合外部状态栏或悬浮提示使用",
+                    "在候选框中显示语音进度。关闭后仍会显示错误提示。",
                     toggle(wetype::settingBool(
                                settings.value("voice_show_panel"), true),
                            true, "voice_show_panel"),

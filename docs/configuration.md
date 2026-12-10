@@ -81,7 +81,7 @@ VS Code、Code OSS、VSCodium 和应用明确标记为“禁止拼写检查”�
 | 本地语音模型 | `local_voice_model`：`wetype`（默认腾讯）、`xasr`、`qwen3`、`firered` 或 `funasr`。切换不删除已下载模型，在线识别不受此选项影响。 |
 | 语音智能整理 | 仅在线模式交给原版引擎的 aggressive polish，字段 `voice_smart_polish`；本地模式保留偏好并禁用该控件。 |
 | 识别后复制到剪贴板 | 默认开启，字段 `voice_copy_to_clipboard`。仅复制当前聚焦会话确认接收的最终结果，详见[流式语音输入](voice-input.md#提交与剪贴板)。 |
-| 显示语音状态面板 | 默认开启，字段 `voice_show_panel`。控制语音输入期间是否在 Fcitx 候选面板中显示语音状态、提示与非内嵌预编辑；关闭后仍保留输入框内嵌预编辑、正常提交、剪贴板复制及 `voice-inbox.json` 状态输出，方便外部状态栏或自定义悬浮 HUD 接管显示。 |
+| 显示语音状态面板 | 默认开启，字段 `voice_show_panel`。控制 Fcitx 候选面板是否显示语音进度和非内嵌预编辑。错误提示、输入框内嵌预编辑、上屏、剪贴板复制和 `voice-inbox.json` 都照常工作。 |
 | 快捷键 | 启动语音 `voice_launch_key`，按住说话 `voice_hold_key`，默认值见下表。 |
 
 ## 快捷键
