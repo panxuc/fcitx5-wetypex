@@ -55,7 +55,7 @@ WeTypeX 由两部分组成：
 - **适配层**：本仓库构建的开源软件包，包括 Fcitx5 插件、ABI 兼容宿主、设置界面和辅助命令。由包管理器或 Nix 安装。
 - **原版运行时**：首次设置时从微信输入法官方下载服务获取的专有组件，校验 SHA-256 后保存在用户目录。WeTypeX 的源码包和软件包都不含这些二进制文件或资源。
 
-当前默认原版输入核心为 3.0.2.689；隔空传送模块、语音 VAD 和界面资源继续取自经过验证的 2.2.3.657 安装包。可选离线语音另行下载官方识别模型。设置中的“原版输入核心”版本只表示核心，适配层版本独立显示。
+当前默认原版输入核心为 3.0.3.697；隔空传送模块、语音 VAD 和界面资源继续取自经过验证的 2.2.3.657 安装包。可选离线语音另行下载官方识别模型。设置中的“原版输入核心”版本只表示核心，适配层版本独立显示。
 
 ```text
 应用程序
@@ -82,7 +82,7 @@ Flatpak 版 Fcitx5 用户可使用 [WeTypeX 扩展](docs/flatpak.md)，目前提
 ### Arch Linux
 
 ```bash
-sudo pacman -U ./fcitx5-wetypex-3.0.2.689-2-x86_64.pkg.tar.zst   # ARM64: ...-aarch64.pkg.tar.zst
+sudo pacman -U ./fcitx5-wetypex-3.0.3.697-1-x86_64.pkg.tar.zst   # ARM64: ...-aarch64.pkg.tar.zst
 # 或从 AUR 在本机构建
 paru -S fcitx5-wetypex
 ```
@@ -92,7 +92,7 @@ paru -S fcitx5-wetypex
 标准包支持 Ubuntu 22.04 及更新版本、Debian 12/13。
 
 ```bash
-sudo apt install ./fcitx5-wetypex_3.0.2.689-2_amd64.deb          # ARM64: ..._arm64.deb
+sudo apt install ./fcitx5-wetypex_3.0.3.697-1_amd64.deb          # ARM64: ..._arm64.deb
 ```
 
 ### Ubuntu 20.04
@@ -100,19 +100,19 @@ sudo apt install ./fcitx5-wetypex_3.0.2.689-2_amd64.deb          # ARM64: ..._ar
 需先安装稳定版 Fcitx5 框架，见[安装指南](docs/installation.md#ubuntu-2004-legacy-deb)。
 
 ```bash
-sudo apt install ./fcitx5-wetypex-legacy_3.0.2.689-2_amd64.deb   # ARM64: ..._arm64.deb
+sudo apt install ./fcitx5-wetypex-legacy_3.0.3.697-1_amd64.deb   # ARM64: ..._arm64.deb
 ```
 
 ### Fedora 及兼容的 RPM 发行版
 
 ```bash
-sudo dnf install ./fcitx5-wetypex-3.0.2.689-2.x86_64.rpm          # ARM64: ...aarch64.rpm
+sudo dnf install ./fcitx5-wetypex-3.0.3.697-1.x86_64.rpm          # ARM64: ...aarch64.rpm
 ```
 
 ### 便携归档
 
 ```bash
-sudo tar --zstd -C / -xf ./fcitx5-wetypex-3.0.2.689-2-linux-x86_64.tar.zst   # ARM64: ...-linux-aarch64.tar.zst
+sudo tar --zstd -C / -xf ./fcitx5-wetypex-3.0.3.697-1-linux-x86_64.tar.zst   # ARM64: ...-linux-aarch64.tar.zst
 ```
 
 NixOS flake、源码构建、各格式的构建基线与依赖说明见[安装指南](docs/installation.md)。ARM64 的 CPU 要求和旧 CPU 兼容方式见 [ARM64 支持](docs/arm64.md)。

@@ -1,6 +1,6 @@
 pkgname=fcitx5-wetypex
-pkgver=3.0.2.689
-pkgrel=2
+pkgver=3.0.3.697
+pkgrel=1
 pkgdesc='WeTypeX native Linux input method for Fcitx5'
 url='https://github.com/panxuc/fcitx5-wetypex'
 arch=('x86_64' 'aarch64')
