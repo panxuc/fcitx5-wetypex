@@ -110,15 +110,24 @@ extern "C" void darwin_arm_printf(), darwin_arm_fprintf(), darwin_arm_snprintf()
     darwin_arm_sprintf(), darwin_arm_asprintf(), darwin_arm_sscanf(),
     darwin_arm_open_entry(), darwin_arm_fcntl_entry(), darwin_arm_ioctl_entry();
 asm(".text\n.p2align 2\n"
-    ".global darwin_arm_printf\ndarwin_arm_printf:\nmov x1, sp\nb darwin_arm_vprintf\n"
-    ".global darwin_arm_fprintf\ndarwin_arm_fprintf:\nmov x2, sp\nb darwin_arm_vfprintf\n"
-    ".global darwin_arm_snprintf\ndarwin_arm_snprintf:\nmov x3, sp\nb darwin_arm_vsnprintf\n"
-    ".global darwin_arm_sprintf\ndarwin_arm_sprintf:\nmov x2, sp\nb darwin_arm_vsprintf\n"
-    ".global darwin_arm_asprintf\ndarwin_arm_asprintf:\nmov x2, sp\nb darwin_arm_vasprintf\n"
-    ".global darwin_arm_sscanf\ndarwin_arm_sscanf:\nmov x2, sp\nb darwin_arm_vsscanf\n"
-    ".global darwin_arm_open_entry\ndarwin_arm_open_entry:\nmov x2, sp\nb darwin_arm_open\n"
-    ".global darwin_arm_fcntl_entry\ndarwin_arm_fcntl_entry:\nmov x2, sp\nb darwin_arm_fcntl\n"
-    ".global darwin_arm_ioctl_entry\ndarwin_arm_ioctl_entry:\nmov x2, sp\nb darwin_arm_ioctl\n");
+    ".global darwin_arm_printf\ndarwin_arm_printf:\n"
+    WETYPE_ARM_BTI_ENTRY "mov x1, sp\nb darwin_arm_vprintf\n"
+    ".global darwin_arm_fprintf\ndarwin_arm_fprintf:\n"
+    WETYPE_ARM_BTI_ENTRY "mov x2, sp\nb darwin_arm_vfprintf\n"
+    ".global darwin_arm_snprintf\ndarwin_arm_snprintf:\n"
+    WETYPE_ARM_BTI_ENTRY "mov x3, sp\nb darwin_arm_vsnprintf\n"
+    ".global darwin_arm_sprintf\ndarwin_arm_sprintf:\n"
+    WETYPE_ARM_BTI_ENTRY "mov x2, sp\nb darwin_arm_vsprintf\n"
+    ".global darwin_arm_asprintf\ndarwin_arm_asprintf:\n"
+    WETYPE_ARM_BTI_ENTRY "mov x2, sp\nb darwin_arm_vasprintf\n"
+    ".global darwin_arm_sscanf\ndarwin_arm_sscanf:\n"
+    WETYPE_ARM_BTI_ENTRY "mov x2, sp\nb darwin_arm_vsscanf\n"
+    ".global darwin_arm_open_entry\ndarwin_arm_open_entry:\n"
+    WETYPE_ARM_BTI_ENTRY "mov x2, sp\nb darwin_arm_open\n"
+    ".global darwin_arm_fcntl_entry\ndarwin_arm_fcntl_entry:\n"
+    WETYPE_ARM_BTI_ENTRY "mov x2, sp\nb darwin_arm_fcntl\n"
+    ".global darwin_arm_ioctl_entry\ndarwin_arm_ioctl_entry:\n"
+    WETYPE_ARM_BTI_ENTRY "mov x2, sp\nb darwin_arm_ioctl\n");
 static void *resolve_darwin_arm64(const std::string &name) {
   if (name == "__ZNSt3__19to_stringEe")
     return dlsym(RTLD_DEFAULT, "wetype_to_string_long_double");

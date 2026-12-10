@@ -322,7 +322,11 @@ extern "C" __attribute__((used, noinline)) void shim_objc_message_error(void *, 
 }
 extern "C" void shim_objc_message();
 #if defined(__aarch64__)
+// BTI allows indirect calls and jumps into these bridges when the ELF text
+// is guarded. Use the hint encoding so older processors treat it as a NOP.
+#define WETYPE_ARM_BTI_ENTRY "hint #38\n"
 asm(".text\n.p2align 2\n.global shim_objc_message\nshim_objc_message:\n"
+    WETYPE_ARM_BTI_ENTRY
     "cbnz x0, shim_objc_message_error\nmov x0, #0\nmov x1, #0\n"
     "movi v0.16b, #0\nmovi v1.16b, #0\nmovi v2.16b, #0\nmovi v3.16b, #0\nret\n");
 #else
@@ -1463,9 +1467,11 @@ extern "C" void shim_promise_void_get_future();
 extern "C" void arm_call_get_future(void *, void *, void *);
 asm(".text\n.p2align 2\n"
     ".global shim_promise_void_get_future\nshim_promise_void_get_future:\n"
+    WETYPE_ARM_BTI_ENTRY
     "mov x1, x0\nmov x0, x8\nb shim_promise_void_get_future_impl\n"
     ".global arm_call_get_future\narm_call_get_future:\n"
-    "mov x8, x0\nmov x0, x1\nbr x2\n");
+    WETYPE_ARM_BTI_ENTRY
+    "mov x8, x0\nmov x0, x1\nmov x16, x2\nbr x16\n");
 #else
 #define shim_promise_void_get_future_impl shim_promise_void_get_future
 #endif
@@ -2109,6 +2115,7 @@ asm(
     ".global shim_tlv\n"
     "shim_tlv:\n"
     ".cfi_startproc\n"
+    WETYPE_ARM_BTI_ENTRY
     "sub sp, sp, #688\n"
     ".cfi_def_cfa_offset 688\n"
     "stp x1, x2, [sp, #0]\n"
@@ -2177,6 +2184,7 @@ asm(
     ".p2align 2\n"
     ".global shim_chkstk\n"
     "shim_chkstk:\n"
+    WETYPE_ARM_BTI_ENTRY
     "mov x16, sp\n"
     "sub x17, sp, x9\n"
     "1: sub x16, x16, #4096\n"
@@ -2313,6 +2321,7 @@ static void *trap(const std::string &n) {
 extern "C" void darwin_arm_return_this();
 asm(".text\n.p2align 2\n.global darwin_arm_return_this\n"
     "darwin_arm_return_this:\n.cfi_startproc\n"
+    WETYPE_ARM_BTI_ENTRY
     "stp x0, x30, [sp, #-16]!\n.cfi_def_cfa_offset 16\n.cfi_offset 30, -8\n"
     "blr x16\nldp x0, x30, [sp], #16\n.cfi_def_cfa_offset 0\nret\n.cfi_endproc\n");
 static void *darwin_constructor(void *target) {
