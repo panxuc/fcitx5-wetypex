@@ -77,6 +77,21 @@ static int nibble(char c) {
          : c >= 'a' && c <= 'f' ? c - 'a' + 10
                                 : -1;
 }
+static bool startSessionTakesRecap(const std::string &version) {
+  const auto open = version.rfind('(');
+  const auto close = version.rfind(')');
+  if (open == std::string::npos || close != version.size() - 1 ||
+      close <= open + 1)
+    return false;
+  unsigned long build = 0;
+  for (size_t i = open + 1; i < close; ++i) {
+    const char c = version[i];
+    if (c < '0' || c > '9' || build > 100000000UL)
+      return false;
+    build = build * 10 + unsigned(c - '0');
+  }
+  return build >= 689;
+}
 static void run() {
   output = fdopen(dup(STDOUT_FILENO), "w");
   if (!output || dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
@@ -129,9 +144,9 @@ static void run() {
       const auto uin = std::to_string(business_init_uin.load());
       const bool traditional = wire::number(request.get(), "traditional", 0);
       const auto startSession = syms.at("_voice_engine_start_session");
-      if (upstream_app_version == "3.0.2(689)") {
-        // Build 689 adds needRecap for the desktop's Smart Summary session
-        // policy. Ordinary transcription without Smart Summary passes false.
+      if (startSessionTakesRecap(upstream_app_version)) {
+        // Build 689 and newer add needRecap for the desktop's Smart Summary
+        // session policy. Ordinary transcription passes false.
         using StartSession = void (*)(void *, bool, const char *, bool, bool,
                                       bool, bool);
         reinterpret_cast<StartSession>(startSession)(
