@@ -125,6 +125,7 @@ stdenv.mkDerivation {
     ./feature-options.patch
   ]
   ++ lib.optional (!enableWeTypeTheme) ./preserve-desktop-theme.patch;
+  patchFlags = [ "-p1" "--fuzz=0" ];
 
   nativeBuildInputs = [
     cmake

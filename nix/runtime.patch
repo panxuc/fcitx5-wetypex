@@ -259,9 +259,9 @@ index 296022bd..f9ada372 100644
  """Synchronize the Fcitx clipboard through the original WeType service."""
  import fcntl
  import base64
-@@ -14,6 +14,10 @@ import sys
- import time
- import tempfile
+@@ -20,6 +20,10 @@ import urllib.error
+ import urllib.parse
+ import urllib.request
  
 +os.environ["PATH"] = "@NIX_RUNTIME_PATH@" + os.pathsep + os.environ.get("PATH", "")
 +os.environ.setdefault("TZDIR", "@NIX_TZDIR@")

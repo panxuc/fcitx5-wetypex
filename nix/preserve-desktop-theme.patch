@@ -35,43 +35,8 @@ diff --git a/src/plugin/wetype.cpp b/src/plugin/wetype.cpp
 @@ -1,4 +1,3 @@
 -#include "../common/appearance.hpp"
  #include "../common/json.hpp"
+ #include "../common/punctuation_override.hpp"
  #include "config.hpp"
- #include "english_dictionary.hpp"
-@@ -9,6 +8,7 @@
- #include <clipboard_public.h>
- #include <csignal>
- #include <cstddef>
-+#include <optional>
- #include <cstdlib>
- #include <cstring>
- #include <ctime>
-@@ -37,15 +37,14 @@
- #include <fcitx/userinterfacemanager.h>
- #include <fcntl.h>
- #include <filesystem>
-+#include <set>
- #include <fstream>
- #include <iterator>
- #include <libime/pinyin/pinyinencoder.h>
- #include <linux/input-event-codes.h>
- #include <map>
--#include <optional>
- #include <poll.h>
- #include <queue>
--#include <set>
- #include <spawn.h>
- #include <spell_public.h>
- #include <string>
-@@ -54,8 +53,8 @@
- #include <sys/stat.h>
- #include <sys/un.h>
- #include <sys/wait.h>
-+#include <type_traits>
- #include <tuple>
--#include <type_traits>
- #include <unistd.h>
- #include <utility>
- #include <vector>
 @@ -975,8 +974,6 @@
      appearance->vertical.setValue(*before.appearance->vertical);
      appearance->preeditPosition.setValue(*before.appearance->preeditPosition);

@@ -524,15 +524,15 @@ diff --git a/src/plugin/wetype.cpp b/src/plugin/wetype.cpp
      if (voicePending_ && voiceDaemonPid_ > 1 &&
          kill(voiceDaemonPid_, 0) < 0 && errno == ESRCH) {
        cancelVoice(false);
-@@ -3620,6 +3684,7 @@
+@@ -4096,6 +4160,7 @@
        : instance_(instance), factory_([this](InputContext &ic) {
            return new State(++nextId_, ic);
          }) {
 +    initializeSettings();
      reloadSettings();
-     instance_->inputContextManager().registerProperty("wetypexState",
-                                                       &factory_);
-@@ -3776,11 +3841,11 @@
+ #ifdef WETYPE_HAVE_KIMPANEL_DBUS
+     if (auto *addon = instance_->addonManager().addon("dbus", true)) {
+@@ -4326,11 +4391,11 @@
              if (!start())
                scheduleRestart();
            }
@@ -546,7 +546,7 @@ diff --git a/src/plugin/wetype.cpp b/src/plugin/wetype.cpp
              primeVoice();
            pollVModeWindow();
            if (*config_.update->autoUpdate &&
-@@ -3823,6 +3888,7 @@
+@@ -4375,6 +4440,7 @@
      const auto oldTheme = *config_.appearance->theme;
      const auto oldSize = *config_.appearance->candidateSize;
      config_.load(raw, true);
@@ -554,7 +554,7 @@ diff --git a/src/plugin/wetype.cpp b/src/plugin/wetype.cpp
      const bool themeChanged = *config_.appearance->theme != oldTheme;
      const bool sizeChanged = *config_.appearance->candidateSize != oldSize;
      saveNativeConfig();
-@@ -4643,8 +4709,8 @@
+@@ -5298,8 +5364,8 @@
        return;
      if (ic->capabilityFlags().test(CapabilityFlag::Password))
        return;
