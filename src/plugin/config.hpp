@@ -94,6 +94,7 @@ FCITX_CONFIGURATION(
     Option<bool> fuzzyUnIong{this, "FuzzyUnIong", "模糊拼音 un/iong", false};
     Option<bool> fuzzyAnAi{this, "FuzzyAnAi", "模糊拼音 an/ai", false};
     Option<bool> fuzzyEngOng{this, "FuzzyEngOng", "模糊拼音 eng/ong", false};
+    Option<bool> cloudCandidates{this, "CloudCandidates", "输入时云候选", true};
     Option<bool> standalone{this, "Standalone", "单机模式", false};)
 
 FCITX_CONFIGURATION(
