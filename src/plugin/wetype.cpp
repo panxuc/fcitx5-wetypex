@@ -1871,6 +1871,7 @@ class WeType : public InputMethodEngineV2 {
     networkEnabled_ =
         !json_object_get_boolean(wire::get(j.get(), "standalone"));
     auto *input = config_.input.mutableValue();
+    input->cloudCandidates.setValue(boolSetting("cloud_candidates", true));
     auto mode = wire::str(j.get(), "input_mode");
     input->mode.setValue((mode == "wubi" ||
                          (mode.empty() && wire::number(j.get(), "keyboard") == 5))
@@ -2103,6 +2104,7 @@ class WeType : public InputMethodEngineV2 {
     wire::put(json.get(), "symbol_auto_change", bool(*input.symbolAutoChange));
     wire::put(json.get(), "decimal_before_space", bool(*input.decimalBeforeSpace));
     wire::put(json.get(), "symbol_auto_pair", bool(*input.symbolAutoPair));
+    wire::put(json.get(), "cloud_candidates", bool(*input.cloudCandidates));
     wire::put(json.get(), "standalone", bool(*input.standalone));
     wire::put(json.get(), "default_language",
               std::string(*input.defaultLanguage ==
@@ -3707,6 +3709,7 @@ class WeType : public InputMethodEngineV2 {
     wire::put(json.get(), "before", op == std::string("predict") ? key : "");
     wire::put(json.get(), "chinese_punctuation", int64_t(!englishPunctuation(s)));
     const auto &inputConfig = *config_.input;
+    wire::put(json.get(), "cloud_candidates", bool(*inputConfig.cloudCandidates));
     wire::put(json.get(), "keyboard",
               int64_t(*inputConfig.mode == wetype_config::InputMode::Wubi ? 5 : 0));
     static const int doubleSchemes[] = {5, 1, 2, 3, 4, 6, 7};
@@ -4305,7 +4308,8 @@ public:
               focused |= s->active && ic->hasFocus() &&
                          !ic->capabilityFlags().test(CapabilityFlag::Password);
               pending |= s->active && s->seq > s->applied;
-              if (networkEnabled_ && !backendUpdates_ && ready_ && s->active && ic->hasFocus() &&
+              if (networkEnabled_ && *config_.input->cloudCandidates &&
+                  !backendUpdates_ && ready_ && s->active && ic->hasFocus() &&
                   !s->preedit.empty() && s->seq == s->applied &&
                   time < s->cloudPollUntil &&
                   time >= s->lastCloudPoll + 100000) {
@@ -5373,7 +5377,8 @@ public:
       ++s->cursor;
       clearDisplayState(s);
       // New cores push asynchronous candidates; older ones retain polling.
-      if (networkEnabled_ && !backendUpdates_ && character != '\'')
+      if (networkEnabled_ && *config_.input->cloudCandidates &&
+          !backendUpdates_ && character != '\'')
         s->cloudPollUntil = now(CLOCK_MONOTONIC) + 8000000;
       send(ic, "key", text);
       panel(ic, s);

@@ -1392,7 +1392,11 @@ int main(int argc, char **argv) {
            toggle(wetype::settingBool(settings.value("auto_space_english"), true),
                   true, "auto_space_english"))}));
   input.body->addWidget(rowsCard(
-      {row("单机模式",
+      {row("输入时云候选",
+           "联网补充候选词，可与设备同步和在线语音分别设置",
+           toggle(wetype::settingBool(settings.value("cloud_candidates"), true),
+                  true, "cloud_candidates")),
+       row("单机模式",
            "无需网络，单机离线使用。不支持跨设备、表情推荐、问 AI 等联网功能",
            toggle(wetype::settingBool(settings.value("standalone"), false),
                   true, "standalone"))}));

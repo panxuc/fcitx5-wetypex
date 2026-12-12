@@ -147,12 +147,12 @@ static void append_utf8_stops(std::vector<size_t> &stops,
     stops.push_back(begin + offset);
   }
 }
-static void configure_cloud_session(unsigned char *config) {
+static void configure_cloud_session(unsigned char *config, bool cloudCandidates) {
   // Windows 2.1.3.18 desktop defaults recovered from wetype_server.exe's
   // SessionConfigRW fallback object and its field serializer.  In particular,
   // the desktop enables cloud candidates while typing, but keeps the mobile-
   // style post-commit "most likely" list disabled.
-  config[0x41] = 1;                 // cloud.enable_cloud_search_by_input
+  config[0x41] = cloudCandidates;   // cloud.enable_cloud_search_by_input
   *(uint32_t *)(config + 0x50) = 3; // cloud.process_input.return_cnt
   *(uint32_t *)(config + 0x54) = 1; // cloud.process_input.predict_next_n
 }
@@ -710,7 +710,8 @@ static void service_loop() {
         alignas(16) unsigned char config[2048]{};
         config[1] = 1;
         if (getenv("WETYPE_NETWORK_LIVE"))
-          configure_cloud_session(config);
+          configure_cloud_session(
+              config, wire::number(request.get(), "cloud_candidates", 1));
         uint32_t keyboard =
             wire::number(request.get(), "keyboard", 0) == 5 ? 5 : 0;
         memcpy(config + 4, &keyboard, sizeof(keyboard));
