@@ -1,4 +1,6 @@
 #pragma once
+#include <charconv>
+
 // C ABI verified against the pinned voice_engine_c_api.cpp wrappers. The
 // original engine owns Opus, VAD, request sequencing, retries and smoothing.
 namespace native_voice {
@@ -77,20 +79,14 @@ static int nibble(char c) {
          : c >= 'a' && c <= 'f' ? c - 'a' + 10
                                 : -1;
 }
-static bool startSessionTakesRecap(const std::string &version) {
+static bool startSessionTakesRecap(std::string_view version) {
   const auto open = version.rfind('(');
-  const auto close = version.rfind(')');
-  if (open == std::string::npos || close != version.size() - 1 ||
-      close <= open + 1)
+  if (open == std::string_view::npos || version.back() != ')')
     return false;
-  unsigned long build = 0;
-  for (size_t i = open + 1; i < close; ++i) {
-    const char c = version[i];
-    if (c < '0' || c > '9' || build > 100000000UL)
-      return false;
-    build = build * 10 + unsigned(c - '0');
-  }
-  return build >= 689;
+  unsigned build = 0;
+  const auto end = version.data() + version.size() - 1;
+  const auto result = std::from_chars(version.data() + open + 1, end, build);
+  return result.ec == std::errc{} && result.ptr == end && build >= 689;
 }
 static void run() {
   output = fdopen(dup(STDOUT_FILENO), "w");
@@ -124,6 +120,7 @@ static void run() {
   auto ready = event("ready");
   wire::boolean(ready.get(), "vad", vadReady);
   emit(std::move(ready));
+  const bool takesRecap = startSessionTakesRecap(upstream_app_version);
   std::string line;
   while (std::getline(std::cin, line)) {
     if (line.size() > 131072)
@@ -144,7 +141,7 @@ static void run() {
       const auto uin = std::to_string(business_init_uin.load());
       const bool traditional = wire::number(request.get(), "traditional", 0);
       const auto startSession = syms.at("_voice_engine_start_session");
-      if (startSessionTakesRecap(upstream_app_version)) {
+      if (takesRecap) {
         // Build 689 and newer add needRecap for the desktop's Smart Summary
         // session policy. Ordinary transcription passes false.
         using StartSession = void (*)(void *, bool, const char *, bool, bool,
