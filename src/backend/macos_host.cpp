@@ -19,6 +19,7 @@
 #include <deque>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <exception>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -26,6 +27,7 @@
 #include <malloc.h>
 #include <map>
 #include <memory>
+#include <new>
 #include <mutex>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -1872,11 +1874,25 @@ extern "C" void *shim_mmap(void *p, size_t n, int prot, int flags, int fd,
 extern "C" void *shim_dlsym(void *h, const char *n) {
   if (h == (void *)-1 || h == (void *)-2 || h == (void *)-3 || h == (void *)-5)
     h = RTLD_DEFAULT;
-  if (!strcmp(n, "__cxa_throw")) {
-    static void *abi = dlopen("libc++abi.so.1", RTLD_NOW);
-    return dlsym(abi, n);
-  }
+  // Match the runtime that allocated the exception and owns its catch stack.
+  // The original core looks up __cxa_throw dynamically.
   return dlsym(h, n);
+}
+// Darwin and the host store one pointer, but libc++ and libstdc++ manage its
+// exception header differently. Keep coroutine exception_ptr operations with
+// the same host runtime as current_exception, including rethrow and cleanup.
+static_assert(sizeof(std::exception_ptr) == sizeof(void *));
+static void shim_exception_copy(std::exception_ptr *out,
+                                const std::exception_ptr *source) noexcept {
+  new (out) std::exception_ptr(*source);
+}
+static std::exception_ptr *shim_exception_assign(
+    std::exception_ptr *out, const std::exception_ptr *source) noexcept {
+  *out = *source;
+  return out;
+}
+static void shim_exception_destroy(std::exception_ptr *value) noexcept {
+  std::destroy_at(value);
 }
 extern "C" void shim_bzero(void *p, size_t n) { memset(p, 0, n); }
 extern "C" int shim_atexit(void (*function)()) { return atexit(function); }
@@ -3167,6 +3183,11 @@ static void *resolve(const std::string &name) {
       {"____chkstk_darwin", (void *)shim_chkstk},
       {"___chkstk_darwin", (void *)shim_chkstk},
       {"_dlsym", (void *)shim_dlsym},
+      {"__ZSt17current_exceptionv", (void *)std::current_exception},
+      {"__ZSt17rethrow_exceptionSt13exception_ptr", (void *)std::rethrow_exception},
+      {"__ZNSt13exception_ptrC1ERKS_", (void *)shim_exception_copy},
+      {"__ZNSt13exception_ptraSERKS_", (void *)shim_exception_assign},
+      {"__ZNSt13exception_ptrD1Ev", (void *)shim_exception_destroy},
       {"_malloc_create_zone", (void *)shim_malloc_create_zone},
       {"_malloc_default_zone", (void *)shim_malloc_default_zone},
       {"_malloc_set_zone_name", (void *)shim_malloc_set_zone_name},
