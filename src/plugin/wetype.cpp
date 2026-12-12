@@ -57,6 +57,7 @@
 #include <spell_public.h>
 #include <string>
 #include <string_view>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -4687,6 +4688,25 @@ public:
     panel(ic, s);
     return true;
   }
+  // Decisions based on the visible list must wait for the most recent
+  // spelling. Queue following presses and releases behind this event too.
+  bool deferUntilCandidates(State *s, KeyEvent &event) {
+    if (s->inputSeq <= s->applied)
+      return false;
+    s->deferredKeys.push_back({event.rawKey(), event.isRelease(), event.time(),
+                               replayingForwarded_});
+    s->selectionPending = true;
+    event.filterAndAccept();
+    return true;
+  }
+  static bool firstCandidateMatchesSpelling(const State *s) {
+    if (s->candidateCursor || !candidateArraySize(s->candidates.get()))
+      return false;
+    auto *word = json_object_array_get_idx(s->candidates.get(), 0);
+    return json_object_is_type(word, json_type_string) &&
+           size_t(json_object_get_string_len(word)) == s->preedit.size() &&
+           !strcasecmp(json_object_get_string(word), s->preedit.c_str());
+  }
   bool selectByKey(InputContext *ic, int pageIndex = -1) {
     auto *s = state(ic);
     if (pageIndex >= pageSize_)
@@ -5443,17 +5463,20 @@ public:
         !(key.states().toInteger() & uint32_t(KeyState::SimpleMask)) &&
         (sym == FcitxKey_bracketleft || sym == FcitxKey_bracketright) &&
         !compositionShortcutKey(key)) {
-      if (s->inputSeq > s->applied) {
-        s->deferredKeys.push_back({e.rawKey(), false, e.time(), replayingForwarded_});
-        s->selectionPending = true;
-        e.filterAndAccept();
+      if (deferUntilCandidates(s, e))
         return;
-      }
       if (commitCandidateEdge(ic, s, sym == FcitxKey_bracketright)) {
         e.filterAndAccept();
         return;
       }
     }
+    const bool editableSpelling = !s->preedit.empty() && !s->editableBegin &&
+        !s->fullWidth && !s->vMode && s->vMenu == VMenu::None &&
+        *config_.input->mode != wetype_config::InputMode::Wubi;
+    const bool address = editableSpelling &&
+        (ic->capabilityFlags().test(CapabilityFlag::Email) ||
+         ic->capabilityFlags().test(CapabilityFlag::Url) ||
+         s->preedit.find_first_of("@._+-") != std::string::npos);
     bool pageDown =
         sym == FcitxKey_Page_Down ||
         key.checkKeyList(instance_->globalConfig().defaultNextPage()) ||
@@ -5461,7 +5484,7 @@ public:
         (!keypadOperator && *config_.shortcuts->pageMinusEqual &&
          sym == FcitxKey_equal) ||
         (*config_.shortcuts->pageBrackets && sym == FcitxKey_bracketright) ||
-        (!keypadOperator && *config_.shortcuts->pageCommaPeriod &&
+        (!keypadOperator && !address && *config_.shortcuts->pageCommaPeriod &&
          sym == FcitxKey_period) ||
         (*config_.shortcuts->pageShiftTab &&
          !key.states().test(KeyState::Shift) && sym == FcitxKey_Tab);
@@ -5469,7 +5492,7 @@ public:
         sym == FcitxKey_Page_Up ||
         key.checkKeyList(instance_->globalConfig().defaultPrevPage()) ||
         key.checkKeyList(*config_.shortcuts->previousPageKeys) ||
-        (!keypadOperator && *config_.shortcuts->pageMinusEqual &&
+        (!keypadOperator && !address && *config_.shortcuts->pageMinusEqual &&
          sym == FcitxKey_minus) ||
         (*config_.shortcuts->pageBrackets && sym == FcitxKey_bracketleft) ||
         (!keypadOperator && *config_.shortcuts->pageCommaPeriod &&
@@ -5566,12 +5589,8 @@ public:
     if (gridEligible && list &&
         (s->candidateGrid || (pageDown && gridTotal > pageSize_)) &&
         (nextRow || previousRow || horizontalGridMovement)) {
-      if (s->inputSeq > s->applied) {
-        s->deferredKeys.push_back({e.rawKey(), false, e.time(), replayingForwarded_});
-        s->selectionPending = true;
-        e.filterAndAccept();
+      if (deferUntilCandidates(s, e))
         return;
-      }
       s->candidateGrid = true;
       const int loaded = candidateDisplayCount(s);
       if (nextRow || previousRow) {
@@ -5602,14 +5621,8 @@ public:
     const Key navigationKey(sym, key.states());
     const bool horizontalNavigation = !s->vMode &&
         (navigationKey.check(FcitxKey_Left) || navigationKey.check(FcitxKey_Right));
-    if (composing && horizontalNavigation && s->inputSeq > s->applied) {
-      // Wait for this spelling's candidates before moving their highlight.
-      // Later keys, including Space, must follow the queued arrow too.
-      s->deferredKeys.push_back({e.rawKey(), e.isRelease(), e.time(), replayingForwarded_});
-      s->selectionPending = true;
-      e.filterAndAccept();
+    if (composing && horizontalNavigation && deferUntilCandidates(s, e))
       return;
-    }
     // Match the original controller: at the first candidate Left edits the
     // spelling; Right edits until the caret reaches its end, then selects.
     // Wubi navigates candidates directly because it has no pinyin caret.
@@ -5705,6 +5718,26 @@ public:
       selectByKey(ic, pageIndex);
       e.filterAndAccept();
       return;
+    }
+    // The desktop passes address punctuation to the core as part of the
+    // spelling. Selecting the first word here would discard the email
+    // completions and could change the case of the text before '@'.
+    const bool addressSeparator = sym == FcitxKey_period ||
+        sym == FcitxKey_underscore || sym == FcitxKey_plus ||
+        sym == FcitxKey_minus;
+    if (editableSpelling && !commandModifiers && !keypadOperator &&
+        (addressSeparator || sym == FcitxKey_at ||
+         (address && sym >= FcitxKey_0 && sym <= FcitxKey_9)) &&
+        !hasPunctuationMapping(s, char(sym), false)) {
+      const bool literal = address || sym == FcitxKey_at;
+      // A period after Chinese input still commits the word and its full
+      // stop. Wait for the current spelling before deciding between the two.
+      if (!literal && deferUntilCandidates(s, e))
+        return;
+      if (literal || firstCandidateMatchesSpelling(s)) {
+        typeCharacter(char(sym));
+        return;
+      }
     }
     if (composing && !s->vMode &&
         (sym == FcitxKey_space || (sym >= FcitxKey_1 && sym <= FcitxKey_9))) {
