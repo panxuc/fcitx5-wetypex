@@ -3,6 +3,7 @@
 #include "../common/wechat_emoticons.hpp"
 #include "control.hpp"
 #include <cstddef>
+#include <optional>
 #include <thread>
 static const wetype::WeChatEmoticons &service_emoticons() {
   static const wetype::WeChatEmoticons data(
@@ -89,6 +90,7 @@ struct ServiceCandidate {
 };
 struct ServiceSession {
   uint64_t engine = 0, revision = 0;
+  std::optional<uint32_t> nativeCandidateVersion;
   uint64_t sequence = 0, epoch = 0, update = 0, sentUpdate = 0;
   ServiceTransport *transport = nullptr;
   const std::thread::id serviceThread = std::this_thread::get_id();
@@ -121,13 +123,33 @@ static void clear_pending_input(ServiceSession &s) {
   s.displayCursor = 0;
   s.cursorStops.clear();
 }
+// The caller holds the session mutex. Reset the native and published
+// candidate identities together so late results cannot revive an old list.
+static void clear_service_candidates(ServiceSession &s) {
+  s.nativeCandidateVersion.reset();
+  s.published.clear();
+  if (!s.candidates.empty()) {
+    s.candidates.clear();
+    ++s.revision;
+  }
+}
+static void clear_service_composition(ServiceSession &s) {
+  s.pending = 0;
+  s.preedit.clear();
+  s.selected.clear();
+  s.cursor = 0;
+  clear_pending_input(s);
+  clear_service_candidates(s);
+}
 // Caller holds the session mutex. Retain the exact candidate IDs sent to the
 // client so a cloud refresh cannot change the meaning of a displayed rank.
 static void publish_service_candidates(ServiceSession &s) {
-  if (s.published.empty() || s.published.back().revision != s.revision)
-    s.published.push_back({s.revision, s.candidates});
-  else
-    s.published.back().candidates = s.candidates;
+  // A page fetch reads the same immutable revision. Reuse its IDs instead
+  // of copying up to 512 candidates again for every window.
+  if (s.candidates.empty() ||
+      (!s.published.empty() && s.published.back().revision == s.revision))
+    return;
+  s.published.push_back({s.revision, s.candidates});
   while (s.published.size() > 4)
     s.published.pop_front();
 }
@@ -265,6 +287,39 @@ static void read_service_candidates(void *iterator,
       std::rotate(output.begin(), word, word + 1);
   }
 }
+// mac-capi-v1 transfers ownership of the primary iterator in both events.
+// Only CandidateUpdated also supplies a second, independently owned iterator.
+struct CandidateIteratorDeleter {
+  void operator()(void *iterator) const {
+    static const auto destroy = reinterpret_cast<void (*)(void *)>(
+        syms.at("_wxime_delete_candidate_iterator"));
+    destroy(iterator);
+  }
+};
+using CandidateIterator = std::unique_ptr<void, CandidateIteratorDeleter>;
+
+static bool receive_candidates(ServiceSession &s, const void *payload,
+                               bool cloudResult) {
+  const auto *bytes = static_cast<const unsigned char *>(payload);
+  void *primary = nullptr, *secondary = nullptr;
+  uint32_t version;
+  memcpy(&primary, bytes, sizeof(primary));
+  if (!cloudResult)
+    memcpy(&secondary, bytes + 16, sizeof(secondary));
+  memcpy(&version, bytes + 24, sizeof(version));
+  CandidateIterator extra(secondary != primary ? secondary : nullptr);
+  CandidateIterator iterator(primary);
+  // A merged cloud result carries the local spelling's version. The IPC
+  // revision, in contrast, advances for every replacement of that list.
+  if (cloudResult && s.nativeCandidateVersion != version)
+    return false;
+  if (!cloudResult)
+    s.nativeCandidateVersion = version;
+  read_service_candidates(iterator.get(), s.candidates, s.wechatEmoji, s.vMode,
+                          s.extendedCandidates);
+  ++s.revision;
+  return true;
+}
 static void service_listener(uint64_t, int32_t *types, void **payloads,
                              uint32_t count, void *opaque) {
   auto &s = *(ServiceSession *)opaque;
@@ -276,30 +331,8 @@ static void service_listener(uint64_t, int32_t *types, void **payloads,
     // An empty PendingInput list is represented by a null head pointer.
     if (!payloads[i] && types[i] != 5)
       continue;
-    if (types[i] == 0) {
-      changed = true;
-      // CCallbackHolder::ParseEvent: iterator +0, kind +8,
-      // cloud iterator +16, version +24 (macOS 2.2.3.657).
-      auto it = *(void **)payloads[i];
-      auto cloud = *((void **)payloads[i] + 2);
-      read_service_candidates(it, s.candidates, s.wechatEmoji, s.vMode,
-                              s.extendedCandidates);
-      ++s.revision;
-      if (it)
-        ((void (*)(void *))syms.at("_wxime_delete_candidate_iterator"))(it);
-      if (cloud && cloud != it)
-        ((void (*)(void *))syms.at("_wxime_delete_candidate_iterator"))(cloud);
-    } else if (types[i] == 6) {
-      changed = true;
-      // _wxime_cloud_result_event: iterator +0, kind +8, version +24.
-      // The iterator is the engine's fully merged list; cloud entries are
-      // identified by their struct marker in read_service_candidates.
-      auto it = *(void **)payloads[i];
-      read_service_candidates(it, s.candidates, s.wechatEmoji, s.vMode,
-                              s.extendedCandidates);
-      ++s.revision;
-      if (it)
-        ((void (*)(void *))syms.at("_wxime_delete_candidate_iterator"))(it);
+    if (types[i] == 0 || types[i] == 6) {
+      changed |= receive_candidates(s, payloads[i], types[i] == 6);
     } else if (types[i] == 2) {
       const char *text = *(const char **)payloads[i];
       uint32_t n = *(uint32_t *)((char *)payloads[i] + 8);
@@ -444,13 +477,7 @@ static bool service_select(ServiceSession &s, unsigned rank,
     ((void (*)(uint64_t))syms.at("_wxime_reset_session"))(s.engine);
     std::lock_guard<std::mutex> lock(s.mutex);
     s.vMode = false;
-    s.pending = 0;
-    s.preedit.clear();
-    s.selected.clear();
-    s.cursor = 0;
-    clear_pending_input(s);
-    s.candidates.clear();
-    ++s.revision;
+    clear_service_composition(s);
   }
   return true;
 }
@@ -474,12 +501,8 @@ static void service_snapshot(ServiceSession &s, json_object *response,
     s.cursor = 0;
     clear_pending_input(s);
   }
-  if (!s.vMode && s.preedit.empty() && s.selected.empty() &&
-      !s.predicting && !s.candidates.empty()) {
-    s.candidates.clear();
-    s.published.clear();
-    ++s.revision;
-  }
+  if (!s.vMode && s.preedit.empty() && s.selected.empty() && !s.predicting)
+    clear_service_candidates(s);
   publish_service_candidates(s);
   wire::put(response, "revision", int64_t(s.revision));
   wire::put(response, "preedit", s.selected + s.preedit);
@@ -846,12 +869,8 @@ static void service_loop() {
             "_wxime_session_set_bool_option"))(s.engine, 0x11, enabled);
         if (!enabled)
           ((void (*)(uint64_t))syms.at("_wxime_reset_session"))(s.engine);
-        s.pending = 0;
-        s.preedit.clear();
-        s.selected.clear();
-        s.cursor = 0;
-        clear_pending_input(s);
-        s.candidates.clear();
+        std::lock_guard<std::mutex> lock(s.mutex);
+        clear_service_composition(s);
       } else if (op == "key") {
         auto key = wire::str(request.get(), "key");
         if (key.size() != 1 || (unsigned char)key[0] < 32 ||
@@ -889,12 +908,7 @@ static void service_loop() {
           ((void (*)(uint64_t))syms.at("_wxime_reset_session"))(s.engine);
           std::lock_guard<std::mutex> lock(s.mutex);
           s.commits.push_back(raw);
-          s.preedit.clear();
-          s.selected.clear();
-          s.cursor = 0;
-          clear_pending_input(s);
-          s.pending = 0;
-          s.candidates.clear();
+          clear_service_composition(s);
         }
         if (pairCursor >= 0 && !mapped.empty()) {
           cursorCommit = mapped;
@@ -954,14 +968,9 @@ static void service_loop() {
         auto raw = s.selected + s.preedit;
         ((void (*)(uint64_t))syms.at("_wxime_reset_session"))(s.engine);
         std::lock_guard<std::mutex> lock(s.mutex);
-        s.pending = 0;
         s.preserveCommitSpacing = op == "raw" && s.vMode;
         s.vMode = false;
-        s.preedit.clear();
-        s.selected.clear();
-        s.cursor = 0;
-        clear_pending_input(s);
-        s.candidates.clear();
+        clear_service_composition(s);
         if (op == "raw" && !raw.empty())
           s.commits.push_back(raw);
       } else if (op != "open" && op != "poll")
